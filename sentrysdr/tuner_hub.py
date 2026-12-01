@@ -39,6 +39,7 @@ QUEUE_SIZE = 96  # frames waiting for one browser; past this its frames are drop
 WATERFALL_ROOM = QUEUE_SIZE // 2
 SYNC_SECONDS = 3.0
 COMMANDS_PER_SECOND = 30
+SYNC_RETRIES = 5  # an empty room whose last sync couldn't be delivered is kept this many turns, then reaped
 
 
 @dataclass
@@ -78,6 +79,7 @@ class Room:
     viewers: dict[int, Viewer] = field(default_factory=dict)
     controller: int | None = None
     state: dict = field(default_factory=lambda: {"running": False})
+    retries: int = 0  # how many times the last (empty room's) sync has failed to reach the node
 
 
 class TunerError(Exception):
@@ -119,6 +121,7 @@ class TunerHub:
             raise TunerError(f"This tuner already has {MAX_VIEWERS} people on it. Try again later.")
         viewer = Viewer(next(self.ids), user_id, name, is_admin, can_own or is_admin)
         room.viewers[viewer.id] = viewer
+        room.retries = 0  # someone's back: the empty room's retry count starts over if it empties again
         self._sync(key)
         self._announce(key)
         return viewer
@@ -131,8 +134,11 @@ class TunerHub:
         if room.controller == viewer.id:
             room.controller = None  # free again: someone takes it, it isn't handed on by itself
         if not room.viewers:
-            self._sync(key)
-            del self.rooms[key]
+            # The node still has to hear that nobody's watching: without that its TunerSession
+            # keeps decoding for a listener who's gone. If the send failed, the room stays and
+            # run() keeps trying until the sync lands or the retries run out.
+            if self._sync(key) or room.retries >= SYNC_RETRIES:
+                del self.rooms[key]
             return
         self._announce(key)
 
@@ -233,11 +239,11 @@ class TunerHub:
                 self._announce((owner, serial))
 
     # --- keeping nodes and browsers up to date ------------------------------------------------
-    def _sync(self, key: tuple[int, str]) -> None:
+    def _sync(self, key: tuple[int, str]) -> bool:
         room = self.rooms.get(key)
         viewers = room.viewers.values() if room else []
-        self.send(key[0], key[1], {"op": "sync", "watching": bool(viewers),
-                                   "listeners": {str(v.id): v.listen for v in viewers if v.listen}})
+        return self.send(key[0], key[1], {"op": "sync", "watching": bool(viewers),
+                                          "listeners": {str(v.id): v.listen for v in viewers if v.listen}})
 
     def _announce(self, key: tuple[int, str]) -> None:
         room = self.rooms.get(key)
@@ -261,4 +267,14 @@ class TunerHub:
         while True:
             await asyncio.sleep(SYNC_SECONDS)
             for key in list(self.rooms):
-                self._sync(key)
+                room = self.rooms.get(key)
+                if room is None:
+                    continue
+                if not room.viewers:
+                    # Everyone has gone but the last sync may not have reached the node. Retry
+                    # until it lands; the room only disappears once the node has stopped for it.
+                    room.retries += 1
+                    if self._sync(key) or room.retries >= SYNC_RETRIES:
+                        del self.rooms[key]
+                else:
+                    self._sync(key)
