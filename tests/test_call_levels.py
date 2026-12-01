@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import math
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -132,3 +133,11 @@ async def test_a_recorded_call_comes_out_at_the_target_level(tmp_path, level_cal
     level = mp3_level_db(saved[0])
     quiet = 20 * math.log10(0.05 / math.sqrt(2))  # about -29 dB as it arrived: within the 12 dB of boost
     assert level == pytest.approx(pipelines.LEVEL_TARGET_DB if level_calls else quiet, abs=1.0)
+
+
+def test_a_long_call_levels_quickly():
+    """A 30-minute call is levelled in the thread: seconds of CPU would hold saving the next call."""
+    signal = np.concatenate([speech(-24, 1.0, gaps=False) for _ in range(300)])
+    started = time.perf_counter()
+    assert pipelines.call_level_gain(pcm(signal), FS) == pytest.approx(4, abs=0.5)
+    assert time.perf_counter() - started < 2.0

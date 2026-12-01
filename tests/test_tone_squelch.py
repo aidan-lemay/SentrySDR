@@ -307,3 +307,37 @@ async def test_a_single_channel_sdr_records_only_the_toned_part(tmp_path):
     meta = calls[0][0]
     assert meta["tone"] == "179.9 Hz" and meta["duration"] == pytest.approx(2.0, abs=0.4)
     assert meta["started_at"] - started == pytest.approx(1.5, abs=0.6)  # its start moved to where the tone began
+
+
+# --- a toned call longer than the collector keeps -----------------------------------------
+# The collector stops at MAX_COLLECT_SECONDS, but calls split at max_call_seconds (30 min):
+# a span still on the air at that tail must reach the recording's end, not be cut off there.
+FAKE_FFMPEG = """\
+#!/usr/bin/env python3
+import shutil, sys
+args = sys.argv[1:]
+shutil.copyfile(args[args.index("-i") + 1], args[-1])
+"""
+
+
+async def test_a_toned_call_longer_than_the_collector_keeps_is_not_truncated(tmp_path):
+    from sentrysdr.engine import CallWriter
+    install_tool(tmp_path / "bin", "ffmpeg", FAKE_FFMPEG)
+    cfg = make_config(tmp_path, bin_dirs=[tmp_path / "bin"], max_call_seconds=1800)
+    saved = []
+
+    async def sink(meta, path):
+        saved.append((meta, path.read_bytes()))
+
+    seconds = subaudible.MAX_COLLECT_SECONDS + 20  # 620 s: twenty past the collected tail
+    writer = CallWriter(cfg, spec(tone_squelch="ctcss:179.9"), "SER1", FS, tmp_path, sink)
+    pcm = (np.clip(tone(179.9, seconds) + voice(seconds), -1, 1) * 32767).astype("<i2").tobytes()
+    for start in range(0, len(pcm), 6400):
+        chunk = pcm[start:start + 6400]
+        writer.subaudio.feed(chunk)
+        writer.write(chunk)
+    await writer.finish()
+    meta, data = saved[0]
+    assert meta["tone"] == "179.9 Hz"
+    assert meta["duration"] == pytest.approx(seconds, abs=1.0)
+    assert len(data) == pytest.approx(seconds * FS * 2, rel=0.01)

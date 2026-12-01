@@ -242,3 +242,11 @@ def test_a_spec_only_decodes_for_analog_audio():
     base = {"recorder_id": 1, "source_id": 1, "target_id": 1, "frequency_hz": 453_750_000, "modulation": "nfm", "tone_outs": True}
     assert pipelines.sanitize_spec(base)["tone_outs"] is True
     assert pipelines.sanitize_spec({**base, "modulation": "dmr"})["tone_outs"] is False
+
+
+def test_a_fade_at_the_end_of_a_doesnt_break_the_pair():
+    """The A tone fades for a few frames, then a half-second gap: the fade frames elapse
+    inside the A run, so measuring the gap from its last matched frame reads it too long
+    and a real page is dropped."""
+    pages = heard(np.concatenate([tone(1006.9, 1.0), tone(None, 0.5), tone(1530.0, 3.0)]))
+    assert [(round(p["a"]), round(p["b"])) for p in pages] == [(1007, 1530)]

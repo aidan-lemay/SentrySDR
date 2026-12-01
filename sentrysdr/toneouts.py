@@ -38,6 +38,7 @@ class Run:
     hz: float
     frames: int
     misses: int = 0
+    end: float = 0.0  # where the run really stopped, fade frames included: set by _end_run
 
     @property
     def seconds(self) -> float:
@@ -97,8 +98,12 @@ class Detector:
             self.run = Run(at, hz, 1)
 
     def _end_run(self) -> None:
-        if self.run is not None and self.run.seconds >= A_MIN:
-            self.runs.append(self.run)
+        if self.run is not None:
+            # The run kept going through its missed frames (a fading tone), so it ends where
+            # the frame that outlasted the gaps finishes, not where the last match did.
+            self.run.end = self.frames * FRAME_SECONDS
+            if self.run.seconds >= A_MIN:
+                self.runs.append(self.run)
         self.run = None
 
     def pages(self) -> list[dict]:
@@ -108,7 +113,9 @@ class Detector:
         while i < len(runs) and len(found) < MAX_PAGES:
             first = runs[i]
             following = runs[i + 1] if i + 1 < len(runs) else None
-            gap = following.start - (first.start + first.seconds) if following else None
+            # From where the A run really ended: fade frames at its tail elapse inside the run,
+            # and first.start + first.seconds misses them, reading the gap too long.
+            gap = following.start - first.end if following else None
             if (following is not None and A_MIN <= first.seconds <= A_MAX and following.seconds >= B_MIN
                     and gap is not None and gap <= BETWEEN_MAX and abs(following.hz - first.hz) > STEADY * first.hz):
                 found.append({"a": round(first.hz, 1), "b": round(following.hz, 1), "at": round(first.start, 2)})

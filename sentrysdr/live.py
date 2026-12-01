@@ -79,6 +79,24 @@ class _Stream:
                     with contextlib.suppress(asyncio.QueueEmpty):
                         queue.get_nowait()
                 queue.put_nowait(chunk)
+        # The encoder died (EOF). Leaving the stream in place with subscribers waiting on
+        # their queues would wedge it, so a fresh encoder takes over and they keep listening.
+        log.warning("live encoder for %s exited; starting a new one", self.key)
+        asyncio.create_task(self._restart())
+
+    async def _restart(self) -> None:
+        await asyncio.sleep(1.0)  # a broken encoder would otherwise restart as fast as it dies
+        if not self.subscribers:
+            return  # nobody's listening; the stream only restarts when someone is
+        pump = self.tasks[0]
+        pump.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pump  # it may be writing silence to the dead encoder's stdin
+        if self.proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                self.proc.kill()
+            await self.proc.wait()
+        await self.start()
 
     async def stop(self) -> None:
         for task in self.tasks:

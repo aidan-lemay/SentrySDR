@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -162,6 +163,8 @@ class Context:
         self._coverage_saved = 0.0
         self._receivers: tuple[float, dict] = (0.0, {})  # (when read, {(node, serial): (source id, lat, lon)})
         self.tracks: dict[str, dict[str, dict]] = {"adsb": {}, "ais": {}}
+        self._tracks_lock = threading.Lock()  # update_tracks runs on the loop, the readers on threadpool threads
+        self._station_id: str | None = None  # cached airframes_station_id, read per message by the ingest thread
         self.live = LiveHub(cfg, self._live_demand)
         self.node_links: dict[int, object] = {}
         self.tuners = TunerHub(self._tuner_send)
@@ -223,6 +226,8 @@ class Context:
             session.commit()
         if key == "map_tile_url":
             self._tile_origin = None
+        elif key == "airframes_station_id":
+            self._station_id = None
 
     def tile_origin(self) -> str:
         """Origin of the map tile server, cached because every response's CSP uses it."""
@@ -230,6 +235,12 @@ class Context:
             parts = urlsplit(self.get_setting("map_tile_url").replace("{s}", "a"))
             self._tile_origin = f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
         return self._tile_origin
+
+    def airframes_station_id(self) -> str:
+        """Cached: the ACARS ingest thread looks it up for every message, but it changes rarely."""
+        if self._station_id is None:
+            self._station_id = self.get_setting("airframes_station_id")
+        return self._station_id
 
     def get_secret(self, key: str) -> str:
         stored = self.get_setting(key)
@@ -276,7 +287,16 @@ class Context:
             if self.limiter.blocked(key, ACARS_LIMIT_PER_MINUTE, 60):
                 return  # a flood, whatever its cause, mustn't fill the database
             self.limiter.hit(key, 60)
-            self.ingest_acars(node_id, serial, data)
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not None and running is self.loop:
+                # Two sessions and a commit each; at the message ceiling that's too many loop stalls.
+                future = self.loop.run_in_executor(None, self.ingest_acars, node_id, serial, data)
+                future.add_done_callback(self._log_ingest_failure)
+            else:
+                self.ingest_acars(node_id, serial, data)
             return
         field = "aircraft" if kind == "adsb" else "vessels"
         data = {field: clean_track_items(data.get(field), strict=kind == "adsb")}
@@ -284,7 +304,13 @@ class Context:
             self.trails.add(data["aircraft"])
             self._widen_coverage(node_id, serial, data["aircraft"])
         self.emergencies.check(kind, node_id, serial, data[field])
-        self.tracks.setdefault(kind, {})[f"{node_id}:{serial}"] = {"at": time.time(), "data": data}
+        with self._tracks_lock:
+            self.tracks.setdefault(kind, {})[f"{node_id}:{serial}"] = {"at": time.time(), "data": data}
+
+    def _log_ingest_failure(self, future) -> None:
+        """The ACARS ingest runs unawaited; a database error would otherwise vanish."""
+        if future.exception() is not None:
+            log.error("couldn't store an ACARS message: %s", future.exception())
 
     def ingest_acars(self, node_id: int, serial: str, data: dict) -> None:
         """Store one decoded ACARS message, and feed it on if its target says so."""
@@ -304,7 +330,7 @@ class Context:
             target = session.get(Target, target_id) if target_id else None
             if target is not None and target.kind != "acars":
                 target = None
-            station = self.get_setting("airframes_station_id")
+            station = self.airframes_station_id()
             feed = bool(target and target.airframes_enabled and station)
             session.add(AcarsMessage(
                 received_at=time.time(), node_name=node.name if node else "", serial=serial[:64],
@@ -314,9 +340,13 @@ class Context:
             session.commit()
         if feed and self.loop is not None:
             payload = acars.feed_payload(raw, station)
-            task = self.loop.create_task(self.airframes.send(self.get_setting("airframes_feed"), payload))
-            self.tasks.append(task)
-            task.add_done_callback(lambda done: done in self.tasks and self.tasks.remove(done))
+            # This may run on an executor thread, so hand the task creation to the loop.
+            self.loop.call_soon_threadsafe(self._feed_airframes, self.get_setting("airframes_feed"), payload)
+
+    def _feed_airframes(self, url: str, payload) -> None:
+        task = self.loop.create_task(self.airframes.send(url, payload))
+        self.tasks.append(task)
+        task.add_done_callback(lambda done: done in self.tasks and self.tasks.remove(done))
 
     # --- receiver locations and coverage ------------------------------------
     def receiver_locations(self) -> dict:
@@ -365,7 +395,9 @@ class Context:
         field, identity = ("aircraft", "hex") if kind == "adsb" else ("vessels", "mmsi")
         cutoff = time.time() - TRACK_EXPIRY_SECONDS
         merged: dict[str, dict] = {}
-        for report in sorted(self.tracks.get(kind, {}).values(), key=lambda r: r["at"]):
+        with self._tracks_lock:
+            reports = list(self.tracks.get(kind, {}).values())
+        for report in sorted(reports, key=lambda r: r["at"]):
             if report["at"] >= cutoff:
                 for item in report["data"].get(field, []):
                     if isinstance(item, dict) and item.get(identity) is not None:
@@ -510,8 +542,7 @@ class Context:
         link = self.node_links.get(node_id)
         if link is None:
             return False
-        link.send({"t": "tuner", "serial": serial, "command": command})
-        return True
+        return link.send({"t": "tuner", "serial": serial, "command": command})
 
     async def restart_sdr(self, node: Node, serial: str) -> None:
         if node.is_local:
@@ -534,7 +565,11 @@ class Context:
         link = self.node_links.get(node.id)
         if link is None:
             raise MeasureError("That node is offline.")
-        link.send({"t": "restart_service"})
+        message = {"t": "restart_service"}
+        if self.loop is not None:  # the admin route runs on a threadpool thread, like revoke_node's caller
+            self.loop.call_soon_threadsafe(link.send, message)
+        else:
+            link.send(message)
 
     async def measure(self, node: Node, serial: str, request: dict) -> dict:
         """Measure on the node that holds the SDR. Raises MeasureError with a user-facing reason."""

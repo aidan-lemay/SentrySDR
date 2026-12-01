@@ -282,10 +282,12 @@ def _neighbours(tone: float) -> list[float]:
     return [CTCSS_TONES[i] for i in (index - 1, index + 1) if 0 <= i < len(CTCSS_TONES)]
 
 
-def kept_spans(samples: list[float], rate: float, rule: str) -> tuple[list[tuple[float, float]], tuple[str, str] | None]:
+def kept_spans(samples: list[float], rate: float, rule: str, length: float | None = None) -> tuple[list[tuple[float, float]], tuple[str, str] | None]:
     """Where in a call the rule's tone or code is, as [(start s, end s)], and what was heard there.
 
     Only for a CTCSS or DCS rule. Empty when the tone never shows: the call is dropped.
+    length is the call's whole recording in seconds: the samples stop at MAX_COLLECT_SECONDS,
+    but a span still on the air at that tail reaches the recording's end, not the collected one.
     """
     kind, _, code = rule.partition(":")
     step, width = int(STEP_SECONDS * rate), int(WINDOW_SECONDS * rate)
@@ -325,10 +327,14 @@ def kept_spans(samples: list[float], rate: float, rule: str) -> tuple[list[tuple
             spans[-1][1] = end
         else:
             spans.append([begin, end])
-    length = len(samples) / rate
+    length = len(samples) / rate if length is None else length
+    collected = len(samples) / rate
     # A window still sees the tone when centred up to about a step outside it, so an edge inside
     # the call comes out a step wide. One at the call's own start or end is left as it is.
-    spans = [(s + EDGE_TRIM if s > 0 else s, min(e, length) - (EDGE_TRIM if e < length else 0)) for s, e in spans]
+    # A span still on the air when the samples stop reaches the recording's end, not the collected tail.
+    spans = [(s + EDGE_TRIM if s > 0 else s,
+              length if e >= collected else min(e, length) - (EDGE_TRIM if e < length else 0))
+             for s, e in spans]
     spans = [(s, e) for s, e in spans if e > s]
     if not spans:
         return [], None
