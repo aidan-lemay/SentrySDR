@@ -27,7 +27,7 @@ from .config import Config
 from .engine import UNPLUGGED, MeasureError, Supervisor
 from .live import LiveHub
 from .tuner_hub import TunerHub
-from .models import AcarsMessage, AuditLog, ToneOut, TrackEmergency, UploadSystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
+from .models import AcarsMessage, AuditLog, ToneOut, ToneTable, TrackEmergency, UploadSystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
 from .sdr import enumerate_serials
 from .security import RateLimiter, SecretBox
 
@@ -664,11 +664,16 @@ class Context:
                 started_at=meta["started_at"], ended_at=meta["ended_at"], duration=meta["duration"],
                 rel_path=str(relative), size_bytes=destination.stat().st_size, tone=meta.get("tone"),
             )
+            target = session.get(Target, meta["target_id"]) if meta.get("target_id") else None
             pages = toneouts.clean_pages(meta.get("pages"))
             if pages:
-                recording.tone_outs = toneouts.match(pages, list(session.scalars(select(ToneOut))))
+                # Only the target's own tone table names its pages; without one, the default table does.
+                table_id = target.tone_table_id if target else None
+                if table_id is None:
+                    table_id = session.scalar(select(ToneTable.id).where(ToneTable.is_default))
+                rows = list(session.scalars(select(ToneOut).where(ToneOut.table_id == table_id))) if table_id else []
+                recording.tone_outs = toneouts.match(pages, rows)
             session.add(recording)
-            target = session.get(Target, meta["target_id"]) if meta.get("target_id") else None
             if target is not None:
                 # The recording stays, but a feed should only get one copy of a call.
                 duplicate = self._heard_on_another_sdr(session, recording)

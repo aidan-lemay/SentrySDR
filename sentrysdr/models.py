@@ -7,7 +7,7 @@ from pathlib import Path
 
 from sqlalchemy import JSON, ForeignKey, Index, String, create_engine, event, inspect, text, UniqueConstraint
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 
 class Base(DeclarativeBase):
@@ -173,6 +173,8 @@ class Target(Base):
     tone_squelch: Mapped[str | None] = mapped_column(String(12), nullable=True)  # subaudible.clean_rule; None is off
     level_calls: Mapped[bool | None] = mapped_column(nullable=True)  # even out each call's level: pipelines.call_level_gain
     decode_tone_outs: Mapped[bool | None] = mapped_column(nullable=True)  # find QC2 and long-tone pages: toneouts.Detector
+    tone_table_id: Mapped[int | None] = mapped_column(ForeignKey("tone_tables.id"), nullable=True)  # which tone table names its pages; None is the default table
+    tone_table: Mapped["ToneTable | None"] = relationship()
     clearcut_enabled: Mapped[bool] = mapped_column(default=False)
     # Retired: the ClearCut and RDIO system IDs, typed on each target. Now an UploadSystem each.
     clearcut_system: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -190,10 +192,20 @@ class Target(Base):
     feeds: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # ADS-B and AIS sharing, see feeds.clean
 
 
+class ToneTable(Base):
+    """A named group of tone-out rows. Slaves in different places have different QC2 plans,
+    so each target that decodes tone-outs picks the table that applies to it."""
+    __tablename__ = "tone_tables"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    is_default: Mapped[bool] = mapped_column(default=False)
+
+
 class ToneOut(Base):
     """A page the master names: a station's or group's A and B tones, or one long tone (b_hz None)."""
     __tablename__ = "tone_outs"
     id: Mapped[int] = mapped_column(primary_key=True)
+    table_id: Mapped[int] = mapped_column(ForeignKey("tone_tables.id"))  # which named table this row is in
     name: Mapped[str] = mapped_column(String(120))
     a_hz: Mapped[float] = mapped_column()
     b_hz: Mapped[float | None] = mapped_column(nullable=True)
@@ -643,6 +655,17 @@ def _fill_rtl_tcp_ports(engine) -> None:
                 connection.execute(text("UPDATE sources SET rtl_tcp_port = :p WHERE id = :s"), {"p": port, "s": source_id})
 
 
+def _make_default_tone_table(engine) -> None:
+    """Tone-out rows are now grouped into named tables. Each server gets one default table,
+    and its pre-upgrade tone-out rows all land there. Runs once: existing defaults are kept."""
+    with engine.begin() as connection:
+        default_id = connection.execute(text("SELECT id FROM tone_tables WHERE is_default")).scalar()
+        if default_id is None:
+            default_id = connection.execute(
+                ToneTable.__table__.insert().values(name="Default", is_default=True)).inserted_primary_key[0]
+        connection.execute(text("UPDATE tone_outs SET table_id = :t WHERE table_id IS NULL"), {"t": default_id})
+
+
 def make_session_factory(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(
@@ -670,6 +693,7 @@ def make_session_factory(db_path: Path):
     _drop_retired_uses(engine)
     _fill_feeder_uuids(engine)
     _fill_rtl_tcp_ports(engine)
+    _make_default_tone_table(engine)
     _add_missing_indexes(engine)
     try:
         db_path.chmod(0o600)
