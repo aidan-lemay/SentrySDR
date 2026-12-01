@@ -62,7 +62,7 @@ def cmd_create_admin(cfg, email: str | None) -> int:
     from sqlalchemy import select
 
     from . import security
-    from .context import Context
+    from .context import Context, setup_audit_file
     from .models import User
     if cfg.role != "master":
         print("create-admin only applies to a master", file=sys.stderr)
@@ -77,6 +77,7 @@ def cmd_create_admin(cfg, email: str | None) -> int:
         print(problem, file=sys.stderr)
         return 1
     ctx = Context(cfg)
+    setup_audit_file(cfg)
     with ctx.db() as session:
         user = session.scalar(select(User).where(User.email == email))
         if user is None:
