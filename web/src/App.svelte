@@ -53,7 +53,10 @@
   async function refreshUser() {
     try {
       user = await api('me');
-    } catch {
+      refreshAlerts();
+    } catch (failure) {
+      // A transient network failure (status 0) mustn't bounce a validly-cookie'd user to login.
+      if (failure?.status === 0) return;
       user = null;
     }
   }
@@ -61,6 +64,7 @@
   async function signOut() {
     await api('auth/logout', { method: 'POST' }).catch(() => {});
     user = null;
+    alertCount = 0;  // the next account's badge mustn't carry this one's over
     menuOpen = false;
   }
 
@@ -72,7 +76,7 @@
       scrollTo(0, 0);
     };
     addEventListener('hashchange', onHash);
-    refreshUser().finally(() => { loading = false; refreshAlerts(); });
+    refreshUser().finally(() => { loading = false; });
     const alertTimer = setInterval(refreshAlerts, 30000);
     return () => {
       removeEventListener('hashchange', onHash);
