@@ -284,7 +284,7 @@ class Recording(Base):
     frequency_hz: Mapped[int] = mapped_column(default=0, index=True)
     modulation: Mapped[str] = mapped_column(String(12), default="")
     started_at: Mapped[float] = mapped_column(index=True)
-    ended_at: Mapped[float] = mapped_column()
+    ended_at: Mapped[float] = mapped_column(index=True)  # Scanner polls filter+sort on it
     duration: Mapped[float] = mapped_column()
     rel_path: Mapped[str] = mapped_column(String(255))
     size_bytes: Mapped[int] = mapped_column(default=0)
@@ -458,6 +458,39 @@ def _add_missing_columns(engine) -> None:
                 if column.name not in existing:
                     kind = column.type.compile(dialect=engine.dialect)
                     connection.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {kind}'))
+
+
+def _add_missing_indexes(engine) -> None:
+    """create_all only indexes tables it creates, so a server upgraded from an older version
+    has columns (some just added by _add_missing_columns) without their indexes. Diff the live
+    schema against the models and create whatever is missing."""
+    inspector = inspect(engine)
+    if set(inspector.get_table_names()) < {table.name for table in Base.metadata.sorted_tables}:
+        return  # create_all makes any whole table, indexes included; diff only pre-existing ones
+    with engine.begin() as connection:
+        for table in Base.metadata.sorted_tables:
+            live = [(set(index["column_names"]), bool(index["unique"])) for index in inspector.get_indexes(table.name)]
+            for index in table.indexes:
+                spec = ({column.name for column in index.columns}, bool(index.unique))
+                if spec in live:
+                    continue
+                columns = ", ".join(f'"{column.name}"' for column in index.columns)
+                connection.execute(text(
+                    f'CREATE INDEX IF NOT EXISTS "{index.name}" ON "{table.name}" ({columns})'))
+            # SQLite can't add a constraint to a live table; a unique index does the same job.
+            have = {tuple(constraint["column_names"]) for constraint in inspector.get_unique_constraints(table.name)}
+            for constraint in table.constraints:
+                if not isinstance(constraint, UniqueConstraint):
+                    continue
+                columns = tuple(column.name for column in constraint.columns)
+                if columns in have:
+                    continue
+                if any(spec[0] == set(columns) and spec[1] for spec in live):
+                    continue
+                name = f'uq_{table.name}_{"_".join(columns)}'
+                quoted = ", ".join(f'"{column}"' for column in columns)
+                connection.execute(text(
+                    f'CREATE UNIQUE INDEX IF NOT EXISTS "{name}" ON "{table.name}" ({quoted})'))
 
 
 def _retire_lock_passwords(engine) -> None:
@@ -637,6 +670,7 @@ def make_session_factory(db_path: Path):
     _drop_retired_uses(engine)
     _fill_feeder_uuids(engine)
     _fill_rtl_tcp_ports(engine)
+    _add_missing_indexes(engine)
     try:
         db_path.chmod(0o600)
     except OSError:
