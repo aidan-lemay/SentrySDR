@@ -1,0 +1,81 @@
+"""Filtering the recordings list by tone and by tone-out page."""
+from __future__ import annotations
+
+import time
+import uuid
+from pathlib import Path
+
+from sqlalchemy import select
+
+from sentrysdr.models import Recording, ToneOut, ToneTable
+
+
+def store_call(ctx, tmp_path, tone=None, pages=None):
+    """A call through the real ingest path, with an optional tone and pages."""
+    audio = Path(tmp_path) / f"{uuid.uuid4()}.mp3"
+    audio.write_bytes(b"ID3fake")
+    started = time.time()
+    meta = {"id": str(uuid.uuid4()), "serial": "SER1", "source_id": None, "source_name": "S",
+            "target_id": None, "target_name": "Dispatch", "recorder_name": "r",
+            "frequency_hz": 453_750_000, "modulation": "nfm",
+            "started_at": started, "ended_at": started + 6, "duration": 6.0,
+            "tone": tone, "pages": pages}
+    assert ctx.store_call(meta, audio, "node")
+    return meta["id"]
+
+
+def add_recording(ctx, tone=None, tone_outs=None):
+    """A bare Recording row, for ids the table doesn't have to produce."""
+    with ctx.db() as session:
+        started = time.time()
+        recording = Recording(id=str(uuid.uuid4()), node_name="node", serial="SER1", source_name="S",
+                              target_name="Dispatch", recorder_name="r", frequency_hz=453_750_000,
+                              modulation="nfm", started_at=started, ended_at=started + 6, duration=6.0,
+                              rel_path="2026/01/x.mp3", size_bytes=100, tone=tone, tone_outs=tone_outs)
+        session.add(recording)
+        session.commit()
+        return recording.id
+
+
+def test_filter_by_exact_tone(admin, ctx, tmp_path):
+    first = store_call(ctx, tmp_path, tone="179.9 Hz")
+    store_call(ctx, tmp_path, tone="DCS 023N")
+    assert [r["id"] for r in admin.get("/api/recordings", params={"tone": "179.9 Hz"}).json()["items"]] == [first]
+    # Partial text does not match: the whole stored label has to.
+    assert admin.get("/api/recordings", params={"tone": "179.9"}).json()["items"] == []
+
+
+def test_filter_by_tone_out_page(admin, ctx, tmp_path):
+    with ctx.db() as session:
+        # A new database seeds one default tone table; its rows name the pages.
+        table_id = session.scalar(select(ToneTable.id).where(ToneTable.is_default))
+        page = ToneOut(table_id=table_id, name="Station 5", a_hz=1006.9, b_hz=1530.0)
+        session.add(page)
+        session.commit()
+        page_id = page.id
+    call = store_call(ctx, tmp_path, pages=[{"a": 1008.1, "b": 1531.0, "at": 0.4}])
+    store_call(ctx, tmp_path)
+    items = admin.get("/api/recordings", params={"tone_out": page_id}).json()["items"]
+    assert [r["id"] for r in items] == [call]
+    assert items[0]["tone_outs"][0]["label"].startswith("Station 5")
+
+
+def test_tone_out_id_3_does_not_match_13(admin, ctx):
+    add_recording(ctx, tone_outs=[{"id": 13, "a": 1008.1, "b": 1531.0, "at": 0.4, "name": "Thirteen"}])
+    third = add_recording(ctx, tone_outs=[{"id": 3, "a": 1006.9, "b": 1530.0, "at": 0.4, "name": "Three"}])
+    assert [r["id"] for r in admin.get("/api/recordings", params={"tone_out": 3}).json()["items"]] == [third]
+    assert admin.get("/api/recordings", params={"tone_out": 13}).json()["total"] == 1
+
+
+def test_tone_composes_with_limit(admin, ctx, tmp_path):
+    store_call(ctx, tmp_path, tone="179.9 Hz")
+    store_call(ctx, tmp_path, tone="179.9 Hz")
+    plain = store_call(ctx, tmp_path)
+    items = admin.get("/api/recordings", params={"tone": "179.9 Hz", "limit": 1}).json()
+    assert items["total"] == 2 and len(items["items"]) == 1
+    # A plain call is still reachable once the tone filter is off.
+    assert admin.get("/api/recordings", params={"call": plain}).json()["total"] == 1
+
+
+def test_bad_tone_out_is_rejected(admin):
+    assert admin.get("/api/recordings", params={"tone_out": "abc"}).status_code == 422
