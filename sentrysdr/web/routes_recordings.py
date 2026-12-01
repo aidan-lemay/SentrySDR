@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, cast, func, or_, select
 
 from .. import keywords, toneouts, uploaders
 from ..models import Recording, UploadJob, User
@@ -49,6 +49,8 @@ def list_recordings(
     source_id: int | None = None, target_id: int | None = None,
     start: float | None = None, end: float | None = None, protected: bool | None = None,
     targets: str | None = Query(default=None, max_length=600, pattern=r"^\d+(,\d+){0,49}$"),
+    tone: str | None = Query(default=None, max_length=16),
+    tone_out: int | None = None,  # a page from the Tone-outs table, matched inside the stored JSON
     ended_after: float | None = None,  # for players: calls finished since then, oldest first
     important: bool = False,  # marked important, or matching this user's keywords
     call: str | None = Query(default=None, max_length=36, pattern=r"^[0-9a-f-]{36}$"),  # one call, as linked from an alert email
@@ -80,6 +82,15 @@ def list_recordings(
         conditions.append(Recording.protected.is_(protected))
     if targets:
         conditions.append(Recording.target_id.in_([int(t) for t in targets.split(",")]))
+    if tone:
+        conditions.append(Recording.tone == tone)
+    if tone_out is not None:
+        # tone_outs is JSON stored as text, so match the page's id. The comma or brace
+        # after it keeps 3 from matching inside 13.
+        conditions.append(or_(
+            cast(Recording.tone_outs, String).like(f'%"id": {tone_out},%'),
+            cast(Recording.tone_outs, String).like(f'%"id": {tone_out}}}%'),
+        ))
     if ended_after is not None:
         conditions.append(Recording.ended_at > ended_after)
     if ended_after is not None:
