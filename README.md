@@ -2,7 +2,7 @@
 
 Self-hosted radio monitoring. SentrySDR tunes RTL-SDR receivers, records each transmission as a separate call, and gives approved users a PWA for live listening, recordings, schedules, and aircraft and ship maps.
 
-It supervises existing tools instead of reimplementing them: `rtl_fm`, `ffmpeg`, `readsb` and tar1090, `AIS-catcher`, `dsd-fme` and `acarsdec`. It can also upload calls to Broadcastify Calls, RDIO Scanner and ClearCut, and share aircraft, ship and ACARS data with community services.
+It supervises existing tools instead of reimplementing them: `rtl_fm`, `ffmpeg`, `readsb` and tar1090, `AIS-catcher`, `dsd-fme`, `acarsdec` and (for 978 MHz UAT) `dump978-fa`. It can also upload calls to Broadcastify Calls, RDIO Scanner and ClearCut, and share aircraft, ship and ACARS data with community services.
 
 ## How it fits together
 
@@ -29,7 +29,7 @@ git clone <this repository> SentrySDR && cd SentrySDR
 sudo ./scripts/install.sh master --with-decoders   # leave out --with-decoders for voice calls only
 ```
 
-The script installs packages, creates the `sentrysdr` user, copies the application to `/opt/sentrysdr`, installs the exact tested Python packages from `requirements.lock`, builds the web interface, and installs the systemd service. It doesn't start anything. `--with-decoders` also builds readsb, tar1090, AIS-catcher, dsd-fme and acarsdec into `/opt/sentrysdr/.vendor`; without them, ADS-B, AIS, digital voice and ACARS targets show a fault.
+The script installs packages, creates the `sentrysdr` user, copies the application to `/opt/sentrysdr`, installs the exact tested Python packages from `requirements.lock`, builds the web interface, and installs the systemd service. It doesn't start anything. `--with-decoders` also builds readsb, tar1090, AIS-catcher, dsd-fme, acarsdec and dump978-fa into `/opt/sentrysdr/.vendor`; without them, ADS-B, AIS, digital voice and ACARS targets show a fault.
 
 1. **Find your SDRs:** `sudo -u sentrysdr /opt/sentrysdr/.venv/bin/python -m sentrysdr -c /etc/sentrysdr/sentrysdr.toml list-sdrs`. It prints a line to paste into the configuration.
 2. **Configure:** edit `/etc/sentrysdr/sentrysdr.toml`. At least set `sdr.serials`, `server.public_url` (the address people will use), `server.timezone`, and `[proxy]` to match how you publish it (see [Publishing the master](#publishing-the-master)). The [example](config/master.example.toml) explains each setting.

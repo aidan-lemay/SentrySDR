@@ -43,9 +43,10 @@
     eu: ['Europe', [131.525, 131.725, 131.825]],
   };
   const MAX_SPAN_MHZ = 2;
-  const MODE_NAMES = { nfm: 'NFM (12.5 kHz)', fm: 'FM (25 kHz)', adsb: 'ADS-B', ais: 'AIS', acars: 'ACARS', rtltcp: 'rtl_tcp', tuner: 'Tuner' };
-  // These frequencies are the standard ones each decoder listens on.
-  const FIXED = { adsb: { modulation: 'adsb', mhz: 1090 }, ais: { modulation: 'ais', mhz: 162 } };
+  const MODE_NAMES = { nfm: 'NFM (12.5 kHz)', fm: 'FM (25 kHz)', adsb: 'ADS-B', uat: 'UAT (978)', ais: 'AIS', acars: 'ACARS', rtltcp: 'rtl_tcp', tuner: 'Tuner' };
+  // These frequencies are the standard ones each decoder listens on. ADS-B picks its own band.
+  const ADSB_BANDS = { adsb: 1090, uat: 978 };
+  const FIXED = { ais: { modulation: 'ais', mhz: 162 } };
 
   let targets = $state([]);
   let systems = $state([]);
@@ -124,8 +125,12 @@
     const audio = form.kind === 'audio';
     const body = {
       name: form.name, description: (form.description ?? '').trim(), kind: form.kind,
-      frequency_hz: form.kind === 'acars' ? channelsHz[0] : Math.round(Number(fixed ? fixed.mhz : form.mhz) * 1e6),
-      modulation: form.kind === 'acars' ? 'acars' : ['rtltcp', 'tuner'].includes(form.kind) ? form.kind : fixed ? fixed.modulation : form.modulation,
+      frequency_hz: form.kind === 'acars' ? channelsHz[0]
+        : form.kind === 'adsb' ? Math.round((ADSB_BANDS[form.modulation] ?? 1090) * 1e6)
+        : Math.round(Number(fixed ? fixed.mhz : form.mhz) * 1e6),
+      modulation: form.kind === 'acars' ? 'acars' : ['rtltcp', 'tuner'].includes(form.kind) ? form.kind
+        : form.kind === 'adsb' ? (ADSB_BANDS[form.modulation] ? form.modulation : 'adsb')
+        : fixed ? fixed.modulation : form.modulation,
       acars_channels: channelsHz, airframes_enabled: form.kind === 'acars' && form.airframes_enabled,
       feeds: feedsBody(form.kind, form.feeds),
       squelch: optionalNumber(form.squelch), volume_db: Number(form.volume_db || 0), tone_filter: form.tone_filter || 'off', tone_squelch: toneRule(form), level_calls: form.kind === 'audio' && Boolean(form.level_calls), decode_tone_outs: form.kind === 'audio' && Boolean(form.decode_tone_outs),
@@ -215,15 +220,25 @@
       <span class="hint">Such as "Fire dispatch, county-wide".</span>
     </label>
     <label class="field"><span>Type</span>
-      <select bind:value={form.kind}>
+      <select bind:value={form.kind} onchange={(event) => { if (event.target.value === 'audio' && ADSB_BANDS[form.modulation]) form.modulation = 'nfm'; }}>
         <option value="audio">Voice calls</option>
-        <option value="adsb">ADS-B aircraft (1090 MHz)</option>
+        <option value="adsb">ADS-B aircraft (1090 or 978 MHz)</option>
         <option value="ais">AIS ships (162 MHz)</option>
         <option value="acars">ACARS aircraft messages</option>
         <option value="tuner">Tuner: tune around from the web, like GQRX</option>
         {#if isAdmin || form.kind === 'rtltcp'}<option value="rtltcp">rtl_tcp: raw samples for GQRX or SDR++</option>{/if}
       </select>
     </label>
+    {#if form.kind === 'adsb'}
+      <label class="field"><span>Band</span>
+        <select value={ADSB_BANDS[form.modulation] ? form.modulation : 'adsb'}
+                onchange={(event) => { form.modulation = event.target.value; form.mhz = ADSB_BANDS[event.target.value]; }}>
+          <option value="adsb">1090 MHz (readsb)</option>
+          <option value="uat">978 MHz UAT (dump978)</option>
+        </select>
+        <span class="hint">978 needs its own SDR. Next to a 1090 receiver on the same machine the two merge onto one map; alone, a 978 receiver runs its own readsb.</span>
+      </label>
+    {/if}
     {#if form.kind === 'acars'}
       <div class="field top"><span>Channels (MHz)</span>
         <div>

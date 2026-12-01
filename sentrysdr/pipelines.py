@@ -18,7 +18,7 @@ ANALOG = {"nfm", "fm", "am", "wfm"}  # nfm: 12.5 kHz channels; fm: 25 kHz (5 kHz
 DIGITAL = {"p25p1": "-f1", "p25p2": "-f2", "dmr": "-fs", "nxdn48": "-fi", "nxdn96": "-fn", "dstar": "-fd", "ysf": "-fy"}
 # DSD-FME writes one channel per time slot for these modes, and mono for the rest.
 TWO_SLOT = {"p25p2", "dmr"}
-MODULATIONS = ANALOG | set(DIGITAL) | {"adsb", "ais", "acars", "rtltcp", "tuner", "multi"}
+MODULATIONS = ANALOG | set(DIGITAL) | {"adsb", "uat", "ais", "acars", "rtltcp", "tuner", "multi"}
 # Multi-channel: one SDR records several voice targets inside its span, with the web tuner's DSP.
 MULTI_MODES = {"nfm": 12_500, "fm": 16_000, "am": 10_000}  # each mode's channel width, Hz
 MULTI_MAX_CHANNELS = 16  # the most any SDR can be set to, under Admin > SDR sources
@@ -264,6 +264,9 @@ def sanitize_spec(spec: dict) -> dict:
             "rtl_tcp_port": int(spec["rtl_tcp_port"]) if spec.get("rtl_tcp_port") is not None else None,
             "multi": [_clean_channel(c) for c in spec.get("multi") or []],
             "rate": int(spec["rate"]) if spec.get("rate") is not None else None,
+            # 978: the port dump978 serves raw UAT on, and whether it gets its own readsb.
+            "uat_in": int(spec["uat_in"]) if spec.get("uat_in") is not None else None,
+            "own_readsb": bool(spec.get("own_readsb")),
         }
     except (KeyError, TypeError, ValueError) as exc:
         raise SpecError(f"bad assignment: {exc}") from exc
@@ -286,11 +289,18 @@ def sanitize_spec(spec: dict) -> dict:
                 raise SpecError("a channel is outside the span")
     elif clean["multi"] or clean["rate"] is not None:
         raise SpecError("only multi-channel uses channels and a rate")
-    if clean["kind"] == "rtltcp":
+    if clean["kind"] == "rtltcp" or (clean["kind"] == "adsb" and clean["modulation"] == "uat"):
         if clean["rtl_tcp_port"] is None or not RTL_TCP_MIN_PORT <= clean["rtl_tcp_port"] <= 65535:
             raise SpecError("rtl_tcp needs a port from 1024 to 65535")
     else:
         clean["rtl_tcp_port"] = None
+    # The 978 wiring is decided per machine when the assignment set is put together.
+    if clean["kind"] != "adsb" or clean["modulation"] != "uat":
+        clean["own_readsb"] = False
+    if clean["kind"] != "adsb":
+        clean["uat_in"] = None
+    elif clean["uat_in"] is not None and not RTL_TCP_MIN_PORT <= clean["uat_in"] <= 65535:
+        raise SpecError("uat_in needs a port from 1024 to 65535")
     if clean["kind"] == "acars":
         problem = acars_channel_problem(clean["channels"])
         if problem:
@@ -520,17 +530,42 @@ def tuner_args(cfg: Config, index: int, spec: dict, port: int, rate: int, center
     return args
 
 
-def readsb_args(cfg: Config, index: int, spec: dict, json_dir: str) -> list[str]:
+def readsb_args(cfg: Config, index: int, spec: dict, json_dir: str, net_only: bool = False) -> list[str]:
     # Networking only when feeding is on, and then outbound plus loopback only: see feeds.readsb_args.
+    # net_only: no stick of its own, just the 978 connector feeding it (readsb holds the UAT code).
+    if net_only:
+        args = [cfg.binary("readsb") or "readsb", "--net-only", "--write-json", json_dir, "--write-json-every", "1", "--quiet"]
+    else:
+        args = [
+            cfg.binary("readsb") or "readsb", "--device-type", "rtlsdr", "--device", str(index),
+            "--write-json", json_dir, "--write-json-every", "1", "--quiet",
+        ]
+        if spec.get("gain_db") is not None:
+            args += ["--gain", f"{spec['gain_db']:g}"]
+        if spec.get("ppm"):
+            args += ["--ppm", str(spec["ppm"])]
+    if spec.get("uat_in"):
+        # A 978 receiver on this machine: its dump978 serves raw UAT, and readsb makes aircraft of it.
+        args += ["--net-connector", f"127.0.0.1,{spec['uat_in']},uat_in"]
+    return args + feeds.readsb_args(spec.get("feeds") or {}, spec.get("feeder_uuid"))
+
+
+def uat_args(cfg: Config, serial: str, spec: dict, port: int) -> list[str]:
+    """dump978-fa on 978 MHz: SoapySDR drives the stick, and the raw UAT leaves on a loopback port.
+
+    The gain is this stick's, as on every other pipeline; None means its own automatic gain."""
     args = [
-        cfg.binary("readsb") or "readsb", "--device-type", "rtlsdr", "--device", str(index),
-        "--write-json", json_dir, "--write-json-every", "1", "--quiet",
+        cfg.binary("dump978-fa") or "dump978-fa",
+        "--sdr", f"driver=rtlsdr,serial={serial}", "--format", "CS8",
+        "--raw-port", f"127.0.0.1:{port}",
     ]
     if spec.get("gain_db") is not None:
-        args += ["--gain", f"{spec['gain_db']:g}"]
+        args += ["--sdr-gain", f"{spec['gain_db']:g}"]
+    else:
+        args += ["--sdr-auto-gain"]
     if spec.get("ppm"):
-        args += ["--ppm", str(spec["ppm"])]
-    return args + feeds.readsb_args(spec.get("feeds") or {}, spec.get("feeder_uuid"))
+        args += ["--sdr-ppm", str(spec["ppm"])]
+    return args
 
 
 def ais_args(cfg: Config, index: int, spec: dict) -> list[str]:

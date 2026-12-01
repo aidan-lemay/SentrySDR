@@ -77,8 +77,26 @@ build_acarsdec() {
   install -m755 "$SRC/acarsdec/build/acarsdec" "$PREFIX/bin/acarsdec"
 }
 
+build_uat() {
+  # dump978-fa talks to the stick through SoapySDR, so that comes first (and its rtlsdr module).
+  # dump978 itself also needs Boost: libboost-program-options-dev, libboost-regex-dev and
+  # libboost-filesystem-dev on Debian/Raspberry Pi OS, and librtlsdr-dev as readsb already does.
+  fetch SoapySDR https://github.com/pothosware/SoapySDR.git &&
+  cmake -S "$SRC/SoapySDR" -B "$SRC/SoapySDR/build" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" &&
+  cmake --build "$SRC/SoapySDR/build" -j"$JOBS" --target install &&
+  fetch SoapyRTLSDR https://github.com/pothosware/SoapyRTLSDR.git &&
+  cmake -S "$SRC/SoapyRTLSDR" -B "$SRC/SoapyRTLSDR/build" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" &&
+  cmake --build "$SRC/SoapyRTLSDR/build" -j"$JOBS" --target install &&
+  fetch dump978 https://github.com/flightaware/dump978.git &&
+  make -C "$SRC/dump978" -j"$JOBS" dump978-fa \
+       CXXFLAGS="-std=c++11 -O2 -Ilibs -I$PREFIX/include" LDFLAGS="-L$PREFIX/lib" &&
+  install -m755 "$SRC/dump978/dump978-fa" "$PREFIX/bin/dump978-fa"
+}
+
 status=0
-for name in readsb ais tar1090 dsd acarsdec; do
+for name in readsb ais tar1090 dsd acarsdec uat; do
   echo "=== building $name ==="
   if ( "build_$name" ); then
     RESULT[$name]=ok

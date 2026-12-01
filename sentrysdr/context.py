@@ -427,7 +427,22 @@ class Context:
                     continue
                 if spec is not None:
                     result.setdefault(source.node_id, {})[source.serial] = spec
+            self._wire_uat(result)
             return result
+
+    def _wire_uat(self, result: dict[int, dict[str, dict]]) -> None:
+        """978 and 1090 on one machine share one readsb: it's the only thing that turns UAT into
+        aircraft, so a 1090 receiver gains a uat_in connector to its dump978 sibling. A 978
+        receiver alone gets a net-only readsb of its own. (Two 978 sticks on one machine: only
+        the first is ingested; that's a setup nobody has.)"""
+        for node_specs in result.values():
+            uat = [s for s in node_specs.values() if s["kind"] == "adsb" and s["modulation"] == "uat"]
+            if not uat:
+                continue
+            others = [s for s in node_specs.values() if s["kind"] == "adsb" and s["modulation"] != "uat"]
+            for spec in others:
+                spec["uat_in"] = uat[0]["rtl_tcp_port"]
+            uat[0]["own_readsb"] = not others
 
     def running_recorders(self, session, source: Source, actives: list[Recorder], bases: list[Recorder]) -> tuple[list[Recorder], bool, bool]:
         """What an SDR runs now, whether as multi-channel, and whether a schedule has taken it over.
@@ -486,7 +501,8 @@ class Context:
             "channels": target.acars_channels or [] if target.kind == "acars" else [],
             "feeds": target.feeds or {} if target.kind in ("adsb", "ais") else {},
             "feeder_uuid": source.feeder_uuid,
-            "rtl_tcp_port": source.rtl_tcp_port if target.kind == "rtltcp" else None,
+            "rtl_tcp_port": source.rtl_tcp_port if target.kind == "rtltcp"
+                           or (target.kind == "adsb" and target.modulation == "uat") else None,
         })
 
     def multi_channels(self, session, source: Source, recorders: list[Recorder]) -> tuple[list[dict], list[Recorder]]:

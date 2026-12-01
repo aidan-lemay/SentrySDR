@@ -2870,3 +2870,34 @@ def test_a_target_can_say_what_its_used_for(admin, ctx):
     # On a multi-channel SDR, each channel shows its own.
     admin.put(f"/api/sources/{source}/channel-mode", json={"multichannel": True}).raise_for_status()
     assert source_row(admin, source)["channels"][0]["description"] == "Fire/EMS dispatch, Lebanon and Hebron"
+
+
+# --- 978 UAT ----------------------------------------------------------------
+def test_a_target_on_978_needs_its_own_stick_and_readsb(ctx, admin):
+    # UAT is ADS-B's other band: an ADS-B target like the 1090 one, on its own SDR.
+    assert admin.post("/api/targets", json={
+        "name": "UAT", "frequency_hz": 978_000_000, "kind": "adsb", "modulation": "uat"}).status_code == 201
+    assert admin.post("/api/targets", json={
+        "name": "not radio", "frequency_hz": 978_000_000, "kind": "audio", "modulation": "uat"}).status_code == 422
+    source = make_source(admin, serial="SER2")
+    uat = admin.post("/api/targets", json={
+        "name": "UAT", "frequency_hz": 978_000_000, "kind": "adsb", "modulation": "uat"}).json()["id"]
+    assert admin.post(f"/api/sources/{source}/assign", json={"target_id": uat}).status_code == 200
+    spec = ctx.assignments()[ctx.local_node_id]["SER2"]
+    assert spec["modulation"] == "uat" and spec["frequency_hz"] == 978_000_000
+    assert spec["rtl_tcp_port"] == source_row(admin, source)["rtl_tcp_port"]  # dump978 serves on it
+    assert spec["own_readsb"] is True  # alone on this machine, so it runs one
+
+
+def test_a_978_receiver_feeds_its_neighbours_1090_readsb(ctx, admin):
+    first = make_source(admin, serial="SER1")
+    second = make_source(admin, serial="SER2")
+    legacy = admin.post("/api/targets", json={
+        "name": "1090", "frequency_hz": 1_090_000_000, "kind": "adsb", "modulation": "adsb"}).json()["id"]
+    uat = admin.post("/api/targets", json={
+        "name": "978", "frequency_hz": 978_000_000, "kind": "adsb", "modulation": "uat"}).json()["id"]
+    assert admin.post(f"/api/sources/{first}/assign", json={"target_id": legacy}).status_code == 200
+    assert admin.post(f"/api/sources/{second}/assign", json={"target_id": uat}).status_code == 200
+    specs = ctx.assignments()[ctx.local_node_id]
+    assert specs["SER1"]["uat_in"] == specs["SER2"]["rtl_tcp_port"]  # readsb reads its sibling's port
+    assert specs["SER2"]["own_readsb"] is False  # the 1090 receiver's readsb does the work

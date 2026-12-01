@@ -1502,3 +1502,96 @@ async def test_concurrent_restarts_leave_one_run_task(tmp_path):
         assert len(running) == 1 and running[0] is worker.task
     finally:
         await worker.stop()
+
+
+# --- 978 UAT ----------------------------------------------------------------
+def test_uat_specs_round_trip_through_sanitize():
+    alone = spec(kind="adsb", modulation="uat", frequency_hz=978_000_000, rtl_tcp_port=2001, own_readsb=True)
+    assert alone["own_readsb"] is True and alone["rtl_tcp_port"] == 2001
+    merged = spec(kind="adsb", modulation="adsb", frequency_hz=1_090_000_000, uat_in=2001)
+    assert merged["uat_in"] == 2001 and merged["own_readsb"] is False and merged["rtl_tcp_port"] is None
+    with pytest.raises(pipelines.SpecError):
+        spec(kind="adsb", modulation="uat", frequency_hz=978_000_000)  # no port to serve on
+    with pytest.raises(pipelines.SpecError):
+        spec(kind="adsb", modulation="adsb", frequency_hz=1_090_000_000, uat_in=99)  # not a usable port
+    other = spec(kind="ais", modulation="ais", frequency_hz=162_000_000, uat_in=2001, own_readsb=True)
+    assert other["uat_in"] is None and other["own_readsb"] is False  # only ADS-B carries 978 wiring
+
+
+def _uat_tools(bins, dump_runs, readsb_runs, aircraft=None):
+    install_tool(bins, "dump978-fa", textwrap.dedent(f"""\
+        #!/usr/bin/env python3
+        import sys, time
+        with open({str(dump_runs)!r}, "a") as f:
+            f.write(" ".join(sys.argv[1:]) + "\\n")
+        time.sleep(60)
+        """))
+    planes = ""
+    if aircraft is not None:  # the fake readsb publishes aircraft, as the real one's json does
+        planes = ('out = sys.argv[sys.argv.index("--write-json") + 1]\n'
+                  f'json.dump({{"aircraft": {aircraft!r}}}, open(out + "/aircraft.json", "w"))')
+    install_tool(bins, "readsb", textwrap.dedent(f"""\
+        #!/usr/bin/env python3
+        import json, sys, time
+        with open({str(readsb_runs)!r}, "a") as f:
+            f.write(" ".join(sys.argv[1:]) + "\\n")
+        PLANES
+        time.sleep(60)
+        """).replace("PLANES", planes))
+
+
+async def test_uat_and_1090_on_one_machine_share_one_readsb(tmp_path):
+    """One machine, one aircraft decoder: the 1090 receiver's readsb ingests its 978 sibling."""
+    bins = tmp_path / "bin"
+    dump_runs, readsb_runs = tmp_path / "dump.log", tmp_path / "readsb.log"
+    _uat_tools(bins, dump_runs, readsb_runs)
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [])
+    try:
+        await sup.apply({"SER1": spec(kind="adsb", modulation="adsb", frequency_hz=1_090_000_000, uat_in=2001),
+                         "SER2": spec(kind="adsb", modulation="uat", frequency_hz=978_000_000,
+                                      rtl_tcp_port=2001, gain_db=42.0)})
+        assert await wait_for(lambda: dump_runs.exists() and readsb_runs.exists())
+        await asyncio.sleep(0.3)
+        assert readsb_runs.read_text().count("\n") == 1  # only the 1090 receiver's
+        assert "--net-connector 127.0.0.1,2001,uat_in" in readsb_runs.read_text()
+        dump = dump_runs.read_text()
+        assert "--sdr driver=rtlsdr,serial=SER2" in dump and "--raw-port 127.0.0.1:2001" in dump
+        assert "--sdr-gain 42" in dump and "--sdr-auto-gain" not in dump
+    finally:
+        await sup.shutdown()
+
+
+async def test_a_uat_receiver_alone_decodes_aircraft_of_its_own(tmp_path):
+    bins = tmp_path / "bin"
+    dump_runs, readsb_runs = tmp_path / "dump.log", tmp_path / "readsb.log"
+    _uat_tools(bins, dump_runs, readsb_runs, aircraft=[{"hex": "uat123", "lat": 1, "lon": 2}])
+    tracks = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [], tracks=lambda *a: tracks.append(a))
+    try:
+        await sup.apply({"SER1": spec(kind="adsb", modulation="uat", frequency_hz=978_000_000,
+                                      rtl_tcp_port=2001, own_readsb=True)})
+        assert await wait_for(lambda: tracks)
+        line = readsb_runs.read_text().splitlines()[-1]
+        assert "--net-only" in line and "--net-connector 127.0.0.1,2001,uat_in" in line
+        assert tracks[0][2]["aircraft"][0]["hex"] == "uat123"
+        assert "--sdr-auto-gain" in dump_runs.read_text()
+    finally:
+        await sup.shutdown()
+
+
+async def test_a_new_978_sibling_restarts_the_1090_readsb_with_its_port(tmp_path):
+    bins = tmp_path / "bin"
+    dump_runs, readsb_runs = tmp_path / "dump.log", tmp_path / "readsb.log"
+    _uat_tools(bins, dump_runs, readsb_runs)
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [])
+    adsb = dict(kind="adsb", modulation="adsb", frequency_hz=1_090_000_000)
+    uat = dict(kind="adsb", modulation="uat", frequency_hz=978_000_000, rtl_tcp_port=2001)
+    try:
+        await sup.apply({"SER1": spec(**adsb)})
+        assert await wait_for(lambda: readsb_runs.exists() and readsb_runs.read_text().count("\n") == 1)
+        assert "uat_in" not in readsb_runs.read_text()
+        await sup.apply({"SER1": spec(**adsb, uat_in=2001), "SER2": spec(**uat)})
+        assert await wait_for(lambda: readsb_runs.read_text().count("\n") == 2)
+        assert "--net-connector 127.0.0.1,2001,uat_in" in readsb_runs.read_text().splitlines()[-1]
+    finally:
+        await sup.shutdown()
