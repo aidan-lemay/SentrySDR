@@ -32,6 +32,7 @@ STATUS_SECONDS = 0.5  # how often each listener's level, stereo and RDS are sent
 STATE_SECONDS = 2.0
 CONNECT_SECONDS = 8.0
 RETUNE_SETTLE_SECONDS = 0.03  # samples still in flight from the old frequency are dropped
+SILENCE_SECONDS = 10.0  # how long rtl_tcp may send nothing while someone's watching before we give up
 MAX_LISTENERS = 16
 
 # rtl_tcp's commands: one byte, then a big-endian 32-bit value.
@@ -124,22 +125,31 @@ class TunerSession:
 
     def _connect(self) -> socket.socket:
         deadline = time.monotonic() + CONNECT_SECONDS
-        while True:
-            try:
-                sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
-                break
-            except OSError:
-                if time.monotonic() > deadline or self.stopping.is_set():
-                    raise
-                time.sleep(0.2)
-        sock.settimeout(2)
-        header = b""
-        while len(header) < 12:  # "RTL0", the tuner type and how many gains it has
-            chunk = sock.recv(12 - len(header))
-            if not chunk:
-                raise OSError("rtl_tcp closed the connection")
-            header += chunk
-        return sock
+        sock = None
+        try:
+            while True:
+                try:
+                    sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline or self.stopping.is_set():
+                        raise
+                    time.sleep(0.2)
+            sock.settimeout(2)
+            header = b""
+            while len(header) < 12:  # "RTL0", the tuner type and how many gains it has
+                chunk = sock.recv(12 - len(header))
+                if not chunk:
+                    raise OSError("rtl_tcp closed the connection")
+                header += chunk
+            if header[:4] != b"RTL0":
+                # free_port() can lose a race: whatever answered may not be rtl_tcp at all.
+                raise OSError(f"port {self.port} answered but isn't rtl_tcp (header {header[:4]!r})")
+            return sock
+        except BaseException:  # a mid-header error or a stranger's bytes: don't leak the socket
+            if sock is not None:
+                sock.close()
+            raise
 
     def _send(self, sock: socket.socket, command: int, value: int) -> None:
         sock.sendall(struct.pack(">BI", command, value & 0xFFFFFFFF))
@@ -216,6 +226,7 @@ class TunerSession:
             dsp = tuner.Tuner(self.rate, self.center_hz)
             self._state()
             discard = 0
+            silent_reads = 0  # consecutive timeouts: a wedged stick shows as a frozen waterfall
             last_status = last_state = time.monotonic()
             while not self.stopping.is_set():
                 while True:
@@ -227,7 +238,15 @@ class TunerSession:
                 try:
                     data = sock.recv(want)
                 except socket.timeout:
+                    if self.watching:
+                        silent_reads += 1
+                        # About 10 s of nothing while someone is watching isn't a quiet channel,
+                        # it's rtl_tcp stalled: error out so the worker restarts it.
+                        if silent_reads * sock.gettimeout() >= SILENCE_SECONDS:
+                            self.error = f"rtl_tcp stopped sending samples for {SILENCE_SECONDS:g} seconds"
+                            break
                     continue
+                silent_reads = 0
                 if not data:
                     self.error = "rtl_tcp stopped sending samples"
                     break
