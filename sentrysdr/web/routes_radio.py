@@ -203,7 +203,7 @@ def _source_view(ctx: Context, db, source: Source, winners: dict, recorders: lis
         "cap_min_hz": source.cap_min_hz, "cap_max_hz": source.cap_max_hz, "uses": source.uses or [],
         "state": status.get("state", "offline" if not online else "idle"),
         "error": status.get("error", ""), "in_call": status.get("in_call", False),
-        "note": status.get("note", ""), "feeds": status.get("feeds") or {}, "rtl_tcp": status.get("rtl_tcp") or {},
+        "note": status.get("note", ""), "feeds": status.get("feeds") or {},
         "call_started": status.get("call_started"), "last_call_at": status.get("last_call_at"),
         "locked": bool(base and base.locked),
         "base_recorder_id": base.id if base else None,
@@ -287,10 +287,14 @@ def list_sources(request: Request, user: User = Depends(current_user), db=Depend
     views = []
     for source in sources:
         view = _source_view(ctx, db, source, winners, recorders)
+        online = view["node_online"]
+        status = ctx.status.get((source.node_id, source.serial), {}) if online else {}
         # Admins only: with the ID, someone else could feed aggregators as this receiver.
         if user.role == "admin":
             view["feeder_uuid"] = source.feeder_uuid
             view["rtl_tcp_port"] = source.rtl_tcp_port
+            # rtl_tcp has no authentication, so only admins may learn its host:port.
+            view["rtl_tcp"] = status.get("rtl_tcp") or {}
             view.update(lat=source.lat, lon=source.lon, alt_m=source.alt_m, quiet_offline=bool(source.quiet_offline))
         if "assign" not in effective_permissions(user):
             view["assigned_by"] = ""  # other people's email addresses
