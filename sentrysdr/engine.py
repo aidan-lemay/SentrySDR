@@ -63,7 +63,7 @@ RESET_RESTART_GAP = 60.0  # at most one automatic restart a minute, so a stick t
 # Changing any of these restarts the tool: they are read when it starts. Volume and the tone filter are read live,
 # and names are only labels.
 RADIO_KEYS = ("kind", "frequency_hz", "modulation", "squelch", "gain_db", "ppm", "channels", "feeds", "feeder_uuid", "rtl_tcp_port",
-              "rate", "multi")
+              "rate", "multi", "uat_in")
 MULTI_STATUS_SECONDS = 1.0  # how often a multi-channel SDR's levels are published
 LOAD_SMOOTHING = 0.05  # each block's share of the processing load figure: a few seconds' average
 MULTI_READ_TIMEOUT = 5.0  # rtl_sdr sends a block every 50 ms or so; this long with nothing means it's stuck
@@ -723,7 +723,8 @@ class Worker:
 
     async def _run(self, spec: dict) -> None:
         delay = RESTART_MIN
-        pipeline = {"adsb": self._run_adsb, "ais": self._run_ais, "acars": self._run_acars,
+        pipeline = {"adsb": self._run_uat if spec["modulation"] == "uat" else self._run_adsb,
+                    "ais": self._run_ais, "acars": self._run_acars,
                     "rtltcp": self._run_rtltcp, "tuner": self._run_tuner, "multi": self._run_multi}.get(spec["kind"], self._run_audio)
         self._set_note("")  # a new assignment starts with a clean slate
         self.feed_status = {}
@@ -1068,6 +1069,67 @@ class Worker:
             await writer.finish()
         except Exception:
             log.exception("[%s] failed to save call %s", self.serial, writer.id)
+
+    async def _run_uat(self, index: int, spec: dict) -> str:
+        """978 UAT: dump978-fa demodulates the stick and serves raw UAT on a loopback port.
+
+        readsb is the only thing here that turns UAT into aircraft, so it always reads this
+        port: the node's 1090 readsb gets a uat_in connector (the assignment wiring decides),
+        and a 978 receiver alone on a machine runs a net-only readsb of its own instead.
+        """
+        port = spec["rtl_tcp_port"]
+        tail = ToolTail()
+        dump = await asyncio.create_subprocess_exec(
+            *pipelines.uat_args(self.cfg, self.serial, spec, port),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=self.cfg.tool_env(),
+        )
+        procs, tasks = [dump], [asyncio.create_task(_log_stderr(self.serial, dump.stderr, tail, self._on_reset))]
+        json_dir: str | None = None
+        try:
+            if spec.get("own_readsb"):
+                json_dir = tempfile.mkdtemp(prefix=f"uat-{self.serial}-", dir=self.sup.tmp_dir)
+                readsb = await asyncio.create_subprocess_exec(
+                    *pipelines.readsb_args(self.cfg, index, {**spec, "uat_in": port}, json_dir, net_only=True),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=self.cfg.tool_env(),
+                )
+                procs.append(readsb)
+                tasks.append(asyncio.create_task(_log_stderr(self.serial, readsb.stderr, tail, self._on_reset)))
+            self._publish("listening", "")
+            settings = spec.get("feeds") or {}
+            addresses = ({key: await asyncio.to_thread(feeds.resolve, feeds.aggregator_hosts(key))
+                          for key in settings.get("aggregators") or []} if json_dir else {})
+            path = Path(json_dir) / "aircraft.json" if json_dir else None
+            checks = 0
+            fed = None  # whether something (readsb) is reading the raw UAT port
+            while all(proc.returncode is None for proc in procs):
+                try:
+                    # Either tool stopping ends it: a demodulator nobody reads is nothing.
+                    await aio.wait_for(asyncio.gather(*(proc.wait() for proc in procs)), 2.0)
+                except asyncio.TimeoutError:
+                    pass
+                if path is not None:
+                    if (addresses or settings.get("beast_port")) and checks % FEED_CHECK_EVERY == 0:
+                        await self._check_feeds(procs[1].pid, addresses, settings.get("beast_port"))
+                    with contextlib.suppress(OSError, ValueError):
+                        data = json.loads(await asyncio.to_thread(path.read_text))
+                        self.sup.tracks("adsb", self.serial, {"aircraft": data.get("aircraft", [])})
+                else:
+                    # Merged into the node's 1090 receiver: its readsb connects to the port.
+                    connected = any(local[1] == port for local, _ in await asyncio.to_thread(feeds.established, dump.pid))
+                    if connected != fed:
+                        fed = connected
+                        self._set_note("" if connected else "nothing is reading this 978 data; is the 1090 receiver running?")
+                checks += 1
+            dead = next((proc for proc in procs if proc.returncode is not None), dump)
+            await _drained(*tasks)
+            return exit_message("dump978-fa" if dead is dump else "readsb", dead.returncode, tail)
+        finally:
+            for proc in procs:
+                await stop_process(proc)
+            for task in tasks:
+                task.cancel()
+            if json_dir:
+                shutil.rmtree(json_dir, ignore_errors=True)
 
     async def _run_adsb(self, index: int, spec: dict) -> str:
         json_dir = tempfile.mkdtemp(prefix=f"adsb-{self.serial}-", dir=self.sup.tmp_dir)
