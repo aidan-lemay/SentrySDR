@@ -246,6 +246,7 @@ When a tool stops for any other reason, the fault shows its last few lines of ou
 - **Live:** **Listen** on the Sources page plays an SDR as it hears it.
 - **Autoplay:** tick **Autoplay new calls** on the Recordings page, or in an SDR's **Calls** list on the Sources page, and each new call plays once it's finished, one after another. On the Recordings page it follows the current search. Untick it, or leave the page, and it stops.
 - **Scanner:** the Scanner page plays new calls from the channels you tick, like a scanner. **Hold** stays on the channel that's playing, **Skip** moves to the next call, and **Just played** lists the last ten. Your channels are remembered in that browser.
+- **Tone chips:** a call heard on a target with tone squelch or tone-outs shows what it carried as a chip: its CTCSS tone, DCS code, or the named tone-out it matched. Select a chip to filter the list to calls carrying that tone.
 
 Only calls that finish after you start are played, never a backlog. Browsers only play sound after a click on the page, so autoplay starts from the tick or **Start scanning**; if one still blocks it, select **Play** once.
 
@@ -542,9 +543,9 @@ A target's **Even out each call's level** brings every recorded call to the same
 
 ### Tone-outs
 
-A target set to **Decode tone-outs** finds fire and EMS pages in its calls: two-tone sequential pages (Motorola Quick Call II and the like, an A tone for about a second then a B tone for about three) and single long tones. Each one is named from **Admin > Tone-outs**, tagged on the recording, and emailed to anyone who follows it.
+A target set to **Decode tone-outs** finds fire and EMS pages in its calls: two-tone sequential pages (Motorola Quick Call II and the like, an A tone for about a second then a B tone for about three) and single long tones. Each one is named from the target's tone table, tagged on the recording, and emailed to anyone who follows it.
 
-- **Admin > Tone-outs:** each station's or group's name, A tone and B tone (none for a long tone). Paste a CSV to add many: name, A, B, notes. A heard tone matches a listed one within 1.5%, as most decoders do. A page that matches nothing is still tagged, as an unknown tone-out with its tones, so you can add it.
+- **Admin > Tone-outs:** tone-outs live in named tables, each holding the agencies and tone pairs for one place or set of channels. A target that decodes tone-outs picks its table on the Targets page, and its heard pages are named from that table. Existing setups start with everything in a **Default** table, which can't be renamed or deleted. Each entry has a name, A tone and B tone (none for a long tone). Paste a CSV to add many: name, A, B, notes. A heard tone matches a listed one within 1.5%, as most decoders do. A page that matches nothing is still tagged, as an unknown tone-out with its tones, so you can add it.
 - **Alert settings > Tone-outs to email about:** follow particular tone-outs, or any. These emails go as soon as the call is saved, without waiting for your gap between emails, as emergencies do.
 - **When:** the page is found while the call is on air, and the email can go once the call ends and is saved. A long dispatch after the tones delays it by that long.
 - **CPU:** a pitch check every 50 ms plus a purity check, about 6 ms a second of audio on a laptop, only while a call is on air, and only on targets with it on. Off costs nothing.
