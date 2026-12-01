@@ -356,7 +356,7 @@
           {#each ADSB_AGGREGATORS as [id, label] (id)}<label class="tick"><input type="checkbox" value={id} bind:group={form.feeds.aggregators} /> {label}</label>{/each}
         </div>
       </div>
-      <p class="small dim form-buttons">readsb connects out; nothing is opened to the network.</p>
+      <p class="small dim form-buttons">readsb connects out; nothing is opened to the network.{#if form.modulation === 'uat'} A 978 receiver alone feeds these itself; merged into a 1090 receiver on the same machine, the 1090 target's feeds carry its data instead.{/if}</p>
       <div class="field"><span>FlightRadar24, FlightAware</span><label class="tick"><input type="checkbox" bind:checked={form.feeds.beastOn} /> Offer data to fr24feed or piaware</label></div>
       {#if form.feeds.beastOn}
         <label class="field"><span>Local port</span>
