@@ -107,6 +107,13 @@ def test_all_sources_visible_to_any_user(admin, listener):
     assert [s["name"] for s in listener.get("/api/sources").json()] == ["Source 1"]
 
 
+def test_source_view_hides_rtl_tcp_from_non_admins(admin, listener):
+    # rtl_tcp has no authentication, so its address is admin-only.
+    source = make_source(admin)
+    assert "rtl_tcp" not in source_row(listener, source)
+    assert "rtl_tcp" in source_row(admin, source)
+
+
 # --- assignment, locks, overrides ------------------------------------------
 def test_operator_assigns_and_it_becomes_desired_state(ctx, admin, operator):
     source = make_source(admin)
