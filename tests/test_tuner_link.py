@@ -31,7 +31,9 @@ server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEAD
 server.bind(("127.0.0.1", port)); server.listen(1)
 conn, _ = server.accept()
 conn.sendall(b"RTL0" + struct.pack(">II", 5, 29))
+rate = int(args[args.index("-s") + 1]) if "-s" in args else 2_048_000  # the stream starts at the rate rtl_tcp was given
 def commands():
+    global rate
     while True:
         data = b""
         while len(data) < 5:
@@ -39,18 +41,20 @@ def commands():
             if not chunk: return
             data += chunk
         cmd, value = struct.unpack(">BI", data)
+        if cmd == 2: rate = value  # a rate command changes the stream, as the real one's does
         log.write(f"cmd {cmd} {value}\n"); log.flush()
 threading.Thread(target=commands, daemon=True).start()
-rate = 2048000
 n = 102400
-phase = 0.0
-step = 2 * math.pi * 100000 / rate
-block = bytearray(2 * n)
-for i in range(n):
-    block[2 * i] = int(127.5 + 60 * math.cos(phase + i * step))
-    block[2 * i + 1] = int(127.5 + 60 * math.sin(phase + i * step))
+block, block_rate = b"", 0
 try:
     while True:
+        if block_rate != rate:  # the carrier stays 100 kHz above center at whatever rate is set
+            step = 2 * math.pi * 100000 / rate
+            block = bytearray(2 * n)
+            for i in range(n):
+                block[2 * i] = int(127.5 + 60 * math.cos(i * step))
+                block[2 * i + 1] = int(127.5 + 60 * math.sin(i * step))
+            block_rate = rate
         conn.sendall(block)
         time.sleep(n / rate)
 except OSError:
@@ -89,7 +93,7 @@ async def test_a_tuner_streams_and_takes_commands(tmp_path, fake_rtl_tcp):
         assert listener == 7 and 15_000 < rate < 17_000 and channels == 1 and level > -20 and is_open
         row = next(d for _, k, d in out if k == "frame" and d[:1] == b"W")
         center, sample_rate = struct.unpack_from("<QI", row, 1)
-        assert center == 145_000_000 and sample_rate == 2_048_000 and len(row) == 13 + 1024
+        assert center == 145_000_000 and sample_rate == 1_536_000 and len(row) == 13 + 1024
         assert await wait_for(lambda: any(k == "json" and d.get("t") == "rx" and d["listener"] == 7 for _, k, d in out))
         # Steering it reaches rtl_tcp as its own commands.
         sup.tuner_command("SER1", {"op": "center", "hz": 146_000_000})
