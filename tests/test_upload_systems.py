@@ -4,16 +4,35 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from sqlalchemy import select
 
-from sentrysdr import uploaders
+from sentrysdr import pipelines, uploaders
 from sentrysdr.models import Recording, Setting, Target, UploadJob, UploadSystem, make_session_factory
 from sentrysdr.security import SecretBox
 
 from .test_radio import make_target, run_uploads, store, upload_system
+
+
+async def test_a_hung_conversion_times_out(tmp_path, monkeypatch):
+    """ffmpeg that never finishes must fail the upload, not hold the lane forever."""
+    audio = tmp_path / "audio" / "in.wav"
+    audio.parent.mkdir(parents=True)
+    audio.write_bytes(b"")
+    monkeypatch.setattr(pipelines, "m4a_args", lambda cfg, src, dst: ["sleep", "30"])
+    monkeypatch.setattr(uploaders, "CONVERSION_TIMEOUT", 0.2)
+    with pytest.raises(uploaders.UploadError, match="audio conversion timed out"):
+        await uploaders.send_clearcut(None, httpx.AsyncClient(), "https://cc.example.com", "key", SimpleNamespace(id="x"), None, audio)
+
+
+async def test_broadcastify_reads_only_the_start_of_the_reply():
+    text = "0 https://signed.example/upload?sig=abcdef " + "y" * (10 * 1024 * 1024)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, text=text)))
+    reply = await uploaders._capped_post(client, "https://broadcastify.example/call")
+    assert reply == text[:2000]
 
 
 def field(body: str, name: str) -> str | None:
