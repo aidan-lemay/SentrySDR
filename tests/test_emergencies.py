@@ -78,6 +78,26 @@ def test_it_ends_and_a_new_one_is_a_new_event(ctx, monkeypatch):
     assert len(events(ctx)) == 2
 
 
+def test_a_sighting_after_a_gap_closes_the_stranded_event(ctx, monkeypatch):
+    """A reception gap longer than END_SECONDS, with no check() in between to expire the watch:
+    re-sighting the same ident must close the event it opened before starting fresh."""
+    clock = Clock(monkeypatch)
+    feed(ctx, clock, [aircraft()], times=6)
+    clock.forward(emergencies.END_SECONDS + 1)
+    feed(ctx, clock, [aircraft()], times=1)
+    [event] = events(ctx)
+    assert event.ended_at is not None and ctx.emergencies.active("adsb") == {}
+
+
+def test_a_restart_closes_events_stranded_open_since_before_it(ctx, monkeypatch):
+    clock = Clock(monkeypatch)
+    feed(ctx, clock, [aircraft()], times=6)
+    clock.forward(emergencies.REUSE_SECONDS + 1)
+    ctx.emergencies = emergencies.Emergencies(ctx.db)  # the startup sweep
+    [event] = events(ctx)
+    assert event.ended_at is not None and event.ended_at == event.last_seen
+
+
 def test_a_restart_carries_on_the_same_event(ctx, monkeypatch):
     clock = Clock(monkeypatch)
     feed(ctx, clock, [aircraft()], times=6)
