@@ -566,23 +566,21 @@ LEVEL_SILENCE = 1e-4  # quieter than this is nothing to level
 
 def call_level_gain(pcm: bytes, rate: int, volume_db: float = 0.0) -> float:
     """dB to bring a call's speech to LEVEL_TARGET_DB, plus the target's volume as a trim."""
-    samples = array("h")
-    samples.frombytes(pcm[: len(pcm) & ~1])
-    if sys.byteorder == "big":
-        samples.byteswap()
+    import numpy as np
+    samples = np.frombuffer(pcm[: len(pcm) & ~1], dtype="<i2")
     frame = max(1, int(LEVEL_FRAME_SECONDS * rate))
-    powers = []
-    peak = 0
-    for start in range(0, len(samples) - frame + 1, frame):
-        chunk = samples[start:start + frame]
-        powers.append(sum(v * v for v in chunk) / frame)
-        peak = max(peak, max(chunk), -min(chunk))
-    if not powers or peak == 0:
+    whole = len(samples) - len(samples) % frame  # a partial frame at the tail isn't measured
+    if whole < frame:
         return 0.0
-    ordered = sorted(powers)
+    blocks = samples[:whole].reshape(-1, frame).astype(np.float64)
+    powers = (blocks * blocks).sum(axis=1) / frame
+    peak = max(abs(float(blocks.max())), abs(float(blocks.min())))
+    if peak == 0:
+        return 0.0
+    ordered = np.sort(powers)
     loud = ordered[min(len(ordered) - 1, int(0.95 * len(ordered)))]
-    speech = [p for p in powers if p >= loud * 10 ** (-LEVEL_SPEECH_BELOW_DB / 10)]
-    rms = math.sqrt(sum(speech) / len(speech)) / 32768
+    speech = powers[powers >= loud * 10 ** (-LEVEL_SPEECH_BELOW_DB / 10)]
+    rms = math.sqrt(speech.mean()) / 32768
     if rms < LEVEL_SILENCE:
         return 0.0
     gain = LEVEL_TARGET_DB + volume_db - 20 * math.log10(rms)
