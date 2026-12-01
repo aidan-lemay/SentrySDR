@@ -51,7 +51,9 @@
   async function refresh() {
     try {
       [sources, targets, recorders] = await Promise.all([
-        api('sources'), api('targets'), api('recorders'), ...Object.keys(callsOpen).map((id) => loadRecent(id)),
+        api('sources'), api('targets'), api('recorders'),
+        // A failed call-list fetch shouldn't sink the whole refresh: try again on the next one.
+        ...Object.keys(callsOpen).map((id) => loadRecent(id).catch(() => {})),
       ]);
       for (const source of sources) {
         drafts[source.id] ??= { target: '', editing: false, channel: '' };

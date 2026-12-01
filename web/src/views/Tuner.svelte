@@ -2,7 +2,7 @@
   // The web tuner. Without ?source= it lists the SDRs that are tuners now, inside the site.
   // With it, it's one tuner in the whole window, laid out like GQRX: the frequency across the top,
   // spectrum and waterfall on the left, and a tabbed panel of settings on the right.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api } from '../lib.js';
   import FreqReadout from '../FreqReadout.svelte';
   import TunerBookmarks from '../TunerBookmarks.svelte';
@@ -466,9 +466,11 @@
   $effect(() => {
     range.low; range.high;  // a contrast change repaints everything kept
     if (range.low >= range.high) return;
-    redrawWaterfall();
-    drawSpectrum();
-    remember();
+    untrack(() => {  // only range.low/high trigger this; the repaint itself reads lots of state
+      redrawWaterfall();
+      drawSpectrum();
+      remember();
+    });
   });
 
   $effect(() => {
@@ -651,7 +653,7 @@
     <div class="tuner-body">
       <!-- svelte-ignore a11y_no_static_element_interactions: the readout, Go to and the panel do the same by keyboard -->
       <div class="tuner-plots" bind:this={plots} style:cursor={cursor} style:grid-template-rows={`${split}% 1fr`}
-        onpointerdown={onDown} onpointermove={onMove} onpointerup={onUp} onpointerleave={onLeave} onwheel={onWheel}>
+        onpointerdown={onDown} onpointermove={onMove} onpointerup={onUp} onpointercancel={onUp} onpointerleave={onLeave} onwheel={onWheel}>
         <canvas class="tuner-spectrum" bind:this={spectrumCanvas} aria-label="Spectrum"></canvas>
         <canvas class="tuner-waterfall" bind:this={waterfallCanvas} width="1024" height={HISTORY} aria-label="Waterfall"></canvas>
         {#if hover}

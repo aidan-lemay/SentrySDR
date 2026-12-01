@@ -13,14 +13,17 @@
   let error = $state('');
   let loaded = $state(false);
 
+  let generation = 0;
   async function load() {
+    const mine = ++generation;
     try {
       const reply = await api(`emergencies?${new URLSearchParams({ kind, order, limit: PAGE, offset })}`);
+      if (mine !== generation) return;  // a newer load, e.g. a filter switch, is on its way
       items = reply.items;
       total = reply.total;
       error = '';
     } catch (failure) {
-      error = failure.message;
+      if (mine === generation) error = failure.message;
     } finally {
       loaded = true;
     }

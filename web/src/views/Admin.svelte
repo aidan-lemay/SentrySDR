@@ -134,13 +134,16 @@
     }
   }
 
+  let userGeneration = 0;
   async function selectUser(user) {
     selected = structuredClone($state.snapshot(user));
     oneTimeSecret = null;
+    const mine = ++userGeneration;
     const [sessions, history] = await Promise.all([
       api(`admin/users/${user.id}/sessions`).catch(() => []),
       api(`admin/audit?user_id=${user.id}&limit=50`).catch(() => []),
     ]);
+    if (mine !== userGeneration) return;  // another user was clicked while these were in flight
     userSessions = sessions;
     selected.history = history;
     await tick();
@@ -475,6 +478,10 @@
       setTimeout(() => URL.revokeObjectURL(link.href), 10000);
       backupPassword = '';
       message = 'Backup downloaded.';
+    } catch {
+      // The only way here past the !response.ok check is the fetch itself failing, i.e. no connection.
+      error = 'Can’t reach the server. Check your connection.';
+      scrollTo(0, 0);
     } finally {
       backingUp = false;
     }
