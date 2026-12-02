@@ -289,7 +289,7 @@
 {#if sources.length}
   <div class="box">
     <table class="table">
-      <thead><tr><th>Source</th><th>Tuned to</th><th>Status</th><th>Last activity</th><th>Actions</th></tr></thead>
+      <thead><tr><th class="w-source">Source</th><th>Tuned to</th><th class="w-status">Status</th><th class="w-when">Last activity</th><th>Actions</th></tr></thead>
       {#each entries as entry (entry.source ? `s${entry.source.id}` : `g${entry.group}`)}
         {#if entry.source}
           {@render row(entry.source)}
@@ -316,7 +316,7 @@
         {@const draft = drafts[source.id]}
         <tbody>
           <tr>
-            <td class="title-cell">
+            <td class="title-cell w-source">
               {source.name}
               {#if source.description}<div class="small" style="font-weight:normal">{source.description}</div>{/if}
               <div class="small dim" style="font-weight:normal">{source.node_name}{source.tuner ? `, ${source.tuner}` : ''}{source.antenna_name ? `, ${source.antenna_name}` : ''}</div>
@@ -354,7 +354,7 @@
                 {/if}
               </div>
             </td>
-            <td data-label="Status">
+            <td class="w-status" data-label="Status">
               <div>
                 {#if source.in_call}<span class="st-air">ON AIR</span><br />{/if}
                 <span class={stateClass(source.state)}>{STATE_LABELS[source.state] ?? source.state}</span>
@@ -374,7 +374,7 @@
               </div>
             </td>
             {#if records(source)}
-              <td data-label="Last activity"><span class="small">{formatTime(source.last_call_at)}</span></td>
+              <td class="w-when" data-label="Last activity"><span class="small">{formatTime(source.last_call_at)}</span></td>
             {:else}
               <td class="wide-only"></td><!-- this target doesn't make calls -->
             {/if}

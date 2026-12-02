@@ -236,6 +236,12 @@ audio { width: 100%; }
   .table td[data-label]::before { content: none; }
   .table td.wide-only { display: table-cell; }
   .table td.actions { width: 1%; }  /* as wide as its widest button, no wider */
+  /* Small columns state their share — sized for what they hold, and the same for every
+     role. The channel column takes whatever is left, so it grows with the stick's
+     channels instead of squeezing them, and never steals from the small ones. */
+  .table .w-source { width: 15%; }
+  .table .w-status { width: 18%; }
+  .table .w-when { width: 14%; }
   .table .title-cell { font-weight: normal; }
 
   .tabs { display: flex; flex-wrap: wrap; gap: 2px; margin-bottom: .75rem; }
