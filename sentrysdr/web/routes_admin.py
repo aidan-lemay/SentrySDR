@@ -21,7 +21,8 @@ from sqlalchemy import delete, func, or_, select, update
 
 from .. import acars, health, notify, security, toneouts, uploaders
 from ..context import SECRET_SETTINGS, SETTING_DEFAULTS
-from ..models import AuditLog, Ban, ToneOut, ToneTable, UploadSystem, Target, User, UserSession, UserWatch
+from ..config import SERIAL_RE
+from ..models import AuditLog, Ban, Node, PeerLink, ToneOut, ToneTable, UploadSystem, Target, User, UserSession, UserWatch
 from .deps import ALL_PERMISSIONS, admin_user, ctx_of, effective_permissions, get_db, ip_of
 from .routes_account import check_new_password, confirm_password, normalize_email, revoke_sessions
 
@@ -605,6 +606,122 @@ def update_settings(body: SettingsBody, request: Request, admin: User = Depends(
         changed.append(key)
     ctx.audit("admin.settings_updated", user=admin, ip=ip_of(request), details={"keys": changed})
     return get_settings(request)
+
+
+# --- peer links: master-to-master feeds (phase 1, feed-only) ---------------------------
+# A peer link fronts its own Node row: the key lives in the same Node.key_hash store the
+# device middleware already checks, and the peer's shared sources arrive as ordinary ones.
+class PeerLinkBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    # The sharer's end: where to dial and what to share. Absent on a link this server issued.
+    url: str | None = Field(default=None, max_length=500)
+    key: str | None = Field(default=None, max_length=128)
+    shares: list[str] | None = None
+    grants: dict | None = None
+    enabled: bool | None = None
+
+
+def clean_peer_shares(shares: list[str] | None) -> list[str] | None:
+    if shares is None:
+        return None
+    return sorted({s for s in shares if isinstance(s, str) and SERIAL_RE.match(s)})[:64]
+
+
+def clean_peer_grant_body(grants: dict | None) -> dict | None:
+    if grants is None:
+        return None
+    clean = {}
+    for grant in ("tracks", "listen", "calls"):
+        if grants.get(grant) is not None:
+            clean[grant] = bool(grants[grant])
+    return clean
+
+
+def peer_link_view(link: PeerLink) -> dict:
+    """One shape for both ends: a receiver cares about status and grants, a sharer about
+    url, shares and enabled. The raw key is never returned."""
+    return {"id": link.id, "name": link.name, "status": "active" if link.enabled else "inactive",
+            "url": link.url or "", "shares": link.shares or [], "enabled": link.enabled,
+            "grants": link.grants or {}, "last_error": link.last_error, "last_seen": link.last_seen,
+            "created_at": link.created_at}
+
+@router.get("/peer-links")
+def list_peer_links(db=Depends(get_db)):
+    return [peer_link_view(link) for link in db.scalars(select(PeerLink).order_by(PeerLink.id))]
+
+
+@router.post("/peer-links", status_code=201)
+def create_peer_link(body: PeerLinkBody, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
+    """Create a peer link. With the other master's address and key it's the sharer's end,
+    and this server dials out; without them it's the receiver's end, and a key is issued."""
+    ctx = ctx_of(request)
+    if body.url:  # the sharer's end: a link this server dials out with
+        if not body.key:
+            raise HTTPException(422, "The other master's key is needed with its address")
+        link = PeerLink(name=body.name, url=body.url.strip(), key=body.key.strip(),
+                        shares=clean_peer_shares(body.shares) or [],
+                        grants=clean_peer_grant_body(body.grants) or {}, enabled=True)
+        db.add(link)
+        db.commit()
+        ctx.restart_peer_links_soon()
+        ctx.audit("peer_link.created", user=admin, ip=ip_of(request), target=link.name)
+        return peer_link_view(link)
+    key = pysecrets.token_urlsafe(32)
+    node = Node(name=body.name, is_peer=True, status="active", key_hash=security.hash_token(key))
+    db.add(node)
+    db.flush()
+    link = PeerLink(name=body.name, node_id=node.id, key_hash=security.hash_token(key))
+    db.add(link)
+    db.commit()
+    ctx.audit("peer_link.created", user=admin, ip=ip_of(request), target=link.name)
+    return {**peer_link_view(link), "key": key}
+
+
+@router.delete("/peer-links/{link_id}")
+def revoke_peer_link(link_id: int, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
+    """Revoke: the link goes inactive, its live socket is closed and the key is dead."""
+    ctx = ctx_of(request)
+    link = db.get(PeerLink, link_id)
+    if link is None:
+        raise HTTPException(404, "Peer link not found")
+    link.enabled = False
+    node = db.get(Node, link.node_id) if link.node_id else None
+    if node is not None:
+        node.status, node.key_hash = "revoked", None
+        socket_link = ctx.node_links.get(node.id)
+        if socket_link is not None and ctx.loop:
+            ctx.loop.call_soon_threadsafe(socket_link.disconnect)
+    db.commit()
+    if link.node_id is None:  # the sharer's end: deleting it stops the dialer outright
+        db.delete(link)
+        db.commit()
+        ctx.restart_peer_links_soon()
+    ctx.audit("peer_link.revoked", user=admin, ip=ip_of(request), target=link.name)
+    return {"detail": "Revoked"}
+
+
+@router.put("/peer-links/{link_id}")
+def update_peer_link(link_id: int, body: PeerLinkBody, request: Request,
+                     admin: User = Depends(admin_user), db=Depends(get_db)):
+    """Edit a link: what it shares and grants on this end, or its name. A link takes
+    effect the moment it's saved, without a restart."""
+    ctx = ctx_of(request)
+    link = db.get(PeerLink, link_id)
+    if link is None:
+        raise HTTPException(404, "Peer link not found")
+    link.name = body.name.strip() or link.name
+    if body.url is not None:
+        link.url = body.url.strip() or None
+    if body.shares is not None:
+        link.shares = clean_peer_shares(body.shares)
+    if body.grants is not None:
+        link.grants = clean_peer_grant_body(body.grants)
+    if body.enabled is not None:
+        link.enabled = body.enabled
+    db.commit()
+    ctx.restart_peer_links_soon()
+    ctx.audit("peer_link.updated", user=admin, ip=ip_of(request), target=link.name)
+    return peer_link_view(link)
 
 
 # --- backup ----------------------------------------------------------------

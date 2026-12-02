@@ -34,6 +34,8 @@
   const isAdmin = user.role === 'admin';
   const canAssign = isAdmin || user.permissions.includes('assign');
   const MODE_LABELS = { adsb: 'ADS-B', rtltcp: 'rtl_tcp', tuner: 'Tuner' };
+  // A peer source is fed from another master over a peer link; this master never commands it.
+  const isPeer = (source) => !!source.is_peer;
   // What to paste into GQRX's Device string. The buffer settings help over a network.
   const gqrxString = (address) => `rtl_tcp=${address},buffers=16,psize=16384`;
   const wildcard = (address) => /^(0\.0\.0\.0|::|\[::\]):/.test(address);
@@ -170,7 +172,7 @@
     const done = await act(source, `sources/${source.id}/assign`, {
       method: 'POST',
       body: { target_id: draft.target === '' ? null : Number(draft.target) },
-    }, draft.target === '' ? 'Target cleared.' : 'Target assigned.');
+    }, draft.target === '' ? 'Target cleared.' : isPeer(source) ? 'Target adopted.' : 'Target assigned.');
     if (done) {
       draft.editing = false;
       await refresh();
@@ -319,7 +321,7 @@
             <td class="title-cell w-source">
               {source.name}
               {#if source.description}<div class="small" style="font-weight:normal">{source.description}</div>{/if}
-              <div class="small dim" style="font-weight:normal">{source.node_name}{source.tuner ? `, ${source.tuner}` : ''}{source.antenna_name ? `, ${source.antenna_name}` : ''}</div>
+              <div class="small dim" style="font-weight:normal">{isPeer(source) ? `Fed by ${source.node_name}` : source.node_name}{source.tuner ? `, ${source.tuner}` : ''}{source.antenna_name ? `, ${source.antenna_name}` : ''}</div>
             </td>
             <td data-label="Tuned to">
               <div>
@@ -383,19 +385,19 @@
                 {#if can('listen_live') && source.active_target?.kind === 'audio'}
                   <button onclick={() => (listening = listening === source.id ? null : source.id)}>{listening === source.id ? 'Stop' : 'Listen'}</button>
                 {/if}
-                {#if (can('tuner') || can('listen_live')) && source.active_target?.kind === 'multi'}
+                {#if (can('tuner') || can('listen_live')) && source.active_target?.kind === 'multi' && !isPeer(source)}
                   <a class="button" href={`#/tuner?source=${source.id}`} target="_blank" rel="noopener" title="See its span and listen anywhere in it, while it records. It can't be moved from there.">View in tuner</a>
                 {/if}
                 {#if can('listen_recordings') && records(source)}
                   <button onclick={() => toggleRecent(source)}>{recent[source.id] ? 'Hide calls' : 'Calls'}</button>
                 {/if}
-                {#if isAdmin && source.state === 'error' && source.node_online}
+                {#if isAdmin && source.state === 'error' && source.node_online && !isPeer(source)}
                   <button onclick={() => restart(source)} title="Stop and start this SDR's tool">Restart</button>
                 {/if}
                 {#if can('maps') && source.active_target?.kind === 'acars'}
                   <a class="button" href="#/messages">Messages</a>
                 {/if}
-                {#if can('tuner') && source.active_target?.kind === 'tuner'}
+                {#if can('tuner') && source.active_target?.kind === 'tuner' && !isPeer(source)}
                   <a class="button" href={`#/tuner?source=${source.id}`} target="_blank" rel="noopener">Open tuner</a>
                 {/if}
               </div>
@@ -432,7 +434,19 @@
               {/if}
               {#if (can('assign') || isAdmin) && draft}
                 <details ontoggle={(event) => event.currentTarget.open && loadSuggestions(source)}>
-                  <summary class="small" style="padding:.3rem 0">Change assignment{scheduleCount(source) ? ` (${scheduleCount(source)} on the schedule)` : ''}</summary>
+                  <summary class="small" style="padding:.3rem 0">{isPeer(source) ? 'Adopt a target for its calls' : 'Change assignment'}{scheduleCount(source) ? ` (${scheduleCount(source)} on the schedule)` : ''}</summary>
+                  {#if isPeer(source)}
+                  <p class="small dim form-buttons">Their master still runs the SDR; nothing is pushed back to it. I only choose which of my targets its calls are recorded under, so my uploads, keywords and alerts run on them.</p>
+                  <label class="field wide"><span>Target</span>
+                    <select bind:value={draft.target} onchange={() => (draft.editing = true)}>
+                      <option value="">None</option>
+                      {#each assignable(source) as target (target.id)}
+                        <option value={target.id}>{target.name} ({formatMHz(target.frequency_hz)})</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <div class="buttons form-buttons"><button class="main" onclick={() => assign(source)}>Adopt</button></div>
+                  {:else}
                   <div class="field wide"><span>Channels</span>
                     <div class="buttons" role="radiogroup" aria-label="Channels">
                       <label class="tick"><input type="radio" name={`mode-${source.id}`} checked={!source.multichannel} disabled={source.locked && !isAdmin} onchange={() => setMultichannel(source, false)} /> Single channel</label>
@@ -490,6 +504,7 @@
                   </label>
                   <div class="buttons form-buttons"><button class="main" disabled={source.locked && !isAdmin} onclick={() => assign(source)}>Assign</button></div>
                   {/if}
+                  {/if}
                   {#if source.locked && !isAdmin}<p class="small st-warn">Locked by an administrator.</p>{/if}
                   {#if isAdmin}
                     <div class="form-buttons">
@@ -499,7 +514,7 @@
                   {/if}
                 </details>
                 {@const m = measures[source.id]}
-                {#if !source.active_target || source.active_target.kind === 'audio' || source.profiles.length}
+                {#if !isPeer(source) && (!source.active_target || source.active_target.kind === 'audio' || source.profiles.length)}
                 <details>
                   <summary class="small" style="padding:.3rem 0">Squelch profiles{source.profiles.length ? ` (${source.profiles.length} saved)` : ''}</summary>
                   <p class="small dim form-buttons">A profile sets squelch and gain for one target on this SDR.</p>
