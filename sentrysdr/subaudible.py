@@ -45,7 +45,8 @@ INPUT_RATE = 16_000
 DECIMATE = 10
 RATE = INPUT_RATE // DECIMATE  # 1600 Hz: the band of interest is under 300 Hz
 LOWPASS_HZ = 300.0
-COLLECT_SECONDS = 3.0
+COLLECT_SECONDS = 3.0  # how long a strict rule needs to judge a window, and detect's quick first answer
+DETECT_SECONDS = 30.0  # detect keeps listening this long: a scratchy opening shouldn't leave a call unnamed
 MIN_SECONDS = 0.4  # less than this can't tell neighbouring tones apart: no answer
 # A tone counts when it holds at least this share of the band's power, and beats the next
 # strongest tone (not counting its own neighbours) by this much.
@@ -153,11 +154,21 @@ class Collector:
 
 # --- deciding when it ends -------------------------------------------------------------
 def identify(samples: list[float], rate: float) -> tuple[str, str] | None:
-    """("ctcss", "179.9"), ("dcs", "023N"), or None when neither is clearly there."""
+    """("ctcss", "179.9"), ("dcs", "023N"), or None when neither is clearly there.
+
+    The first COLLECT_SECONDS settle it when the opening is clean. A scratchy start — a
+    squelch tail, a weak copy — shouldn't leave the call unnamed when the tone is steady
+    after it, so a miss is retried over the whole collected stretch, as a scanner's tone
+    decoder would: it keeps listening while the channel is up and locks on when it can."""
     if len(samples) < MIN_SECONDS * rate:
         return None
     mean = sum(samples) / len(samples)
     centred = [s - mean for s in samples]
+    quick = int(COLLECT_SECONDS * rate)
+    if len(centred) > quick:
+        found = _ctcss(centred[:quick], rate) or _dcs(centred[:quick], rate)
+        if found is not None:
+            return found
     return _ctcss(centred, rate) or _dcs(centred, rate)
 
 
