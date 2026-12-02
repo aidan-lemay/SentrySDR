@@ -99,7 +99,10 @@
     settings: async () => { settings = await api('admin/settings'); systems = await api('admin/upload-systems'); },
     uploads: async () => { settings = await api('admin/settings'); systems = await api('admin/upload-systems'); },
     warnings: async () => { warnings = await api('admin/warnings'); },
-    toneouts: async () => { toneOuts = await api('admin/tone-outs'); },
+    toneouts: async () => {
+      [toneOuts, toneTables] = await Promise.all([api('admin/tone-outs'), api('tone-tables')]);
+      if (!toneTables.some((table) => table.id === toneTableId)) toneTableId = toneTables[0]?.id ?? null;
+    },
     email: async () => { settings = await api('admin/settings'); smtpPassword = ''; },
   };
 
@@ -134,13 +137,16 @@
     }
   }
 
+  let userGeneration = 0;
   async function selectUser(user) {
     selected = structuredClone($state.snapshot(user));
     oneTimeSecret = null;
+    const mine = ++userGeneration;
     const [sessions, history] = await Promise.all([
       api(`admin/users/${user.id}/sessions`).catch(() => []),
       api(`admin/audit?user_id=${user.id}&limit=50`).catch(() => []),
     ]);
+    if (mine !== userGeneration) return;  // another user was clicked while these were in flight
     userSessions = sessions;
     selected.history = history;
     await tick();
@@ -475,6 +481,10 @@
       setTimeout(() => URL.revokeObjectURL(link.href), 10000);
       backupPassword = '';
       message = 'Backup downloaded.';
+    } catch {
+      // The only way here past the !response.ok check is the fetch itself failing, i.e. no connection.
+      error = 'Can’t reach the server. Check your connection.';
+      scrollTo(0, 0);
     } finally {
       backingUp = false;
     }
@@ -482,6 +492,37 @@
 
   // --- tone-outs
   let toneOuts = $state([]);
+  let toneTables = $state([]);
+  let toneTableId = $state(null);
+  let toneTableName = $state('');
+  let newToneTableName = $state('');
+  const toneTable = $derived(toneTables.find((table) => table.id === toneTableId) ?? null);
+  const tableToneOuts = $derived(toneOuts.filter((row) => (row.table_id ?? toneTables[0]?.id) === toneTableId));
+
+  function pickToneTable(event) {
+    toneTableId = Number(event.target.value);
+    toneTableName = '';
+    toneOutForm = blankToneOut();
+  }
+  async function createToneTable(event) {
+    event.preventDefault();
+    if (await run(() => api('admin/tone-tables', { method: 'POST', body: { name: newToneTableName.trim() } }), 'Table added.')) {
+      newToneTableName = '';
+      await loaders.toneouts();
+    }
+  }
+  async function renameToneTable(event) {
+    event.preventDefault();
+    if (await run(() => api(`admin/tone-tables/${toneTable.id}`, { method: 'PUT', body: { name: toneTableName.trim() } }), 'Table renamed.')) {
+      toneTableName = '';
+      await loaders.toneouts();
+    }
+  }
+  const removeToneTable = () => confirm(`Delete table ${toneTable.name}? Its tone-outs move to the default table.`) && run(async () => {
+    await api(`admin/tone-tables/${toneTable.id}`, { method: 'DELETE' });
+    await loaders.toneouts();
+  }, 'Table removed. Its tone-outs are in the default table now.');
+
   const blankToneOut = () => ({ id: null, name: '', a_hz: '', b_hz: '', notes: '' });
   let toneOutForm = $state(blankToneOut());
   let toneOutCsv = $state('');
@@ -489,6 +530,7 @@
     event.preventDefault();
     const body = { name: toneOutForm.name.trim(), a_hz: Number(toneOutForm.a_hz), b_hz: toneOutForm.b_hz === '' ? null : Number(toneOutForm.b_hz), notes: toneOutForm.notes.trim() };
     const path = toneOutForm.id ? `admin/tone-outs/${toneOutForm.id}` : 'admin/tone-outs';
+    if (!toneOutForm.id) body.table_id = Number(toneTableId);
     if (await run(() => api(path, { method: toneOutForm.id ? 'PUT' : 'POST', body }), 'Tone-out saved.')) {
       toneOutForm = blankToneOut();
       await loaders.toneouts();
@@ -1148,8 +1190,35 @@
 
 {#if tab === 'toneouts'}
   <p class="small">Names for pages heard on targets that decode tone-outs. Tones match within 1.5%.</p>
+  <form onsubmit={createToneTable}>
+    <fieldset>
+      <legend>Tone tables</legend>
+      <p class="small">Each table holds its own set of tone-outs, so a target can match pages by location.</p>
+      <label class="field"><span>Table</span>
+        <select value={toneTableId ?? ''} onchange={pickToneTable}>
+          {#each toneTables as table (table.id)}<option value={table.id}>{table.name}{table.is_default ? ' (default)' : ''}</option>{/each}
+        </select>
+      </label>
+      <label class="field"><span>New table name</span><input bind:value={newToneTableName} maxlength="120" required placeholder="Station 5" /></label>
+      <div class="buttons form-buttons"><button>Add table</button></div>
+    </fieldset>
+  </form>
+  {#if toneTable && !toneTable.is_default}
+  <form onsubmit={renameToneTable}>
+    <fieldset>
+      <legend>{toneTable.name}</legend>
+      <label class="field"><span>Rename to</span><input bind:value={toneTableName} maxlength="120" placeholder={toneTable.name} required /></label>
+      <div class="buttons form-buttons">
+        <button>Rename table</button>
+        <button type="button" class="bad" onclick={() => removeToneTable()}>Delete table</button>
+      </div>
+    </fieldset>
+  </form>
+  {:else if toneTable}
+  <p class="small dim">The default table can't be renamed or deleted.</p>
+  {/if}
   <div class="box">
-    {#each toneOuts as row (row.id)}
+    {#each tableToneOuts as row (row.id)}
       <div class="call">
         <div><strong>{row.name}</strong> <span class="mono small">{row.a_hz}{row.b_hz ? ` / ${row.b_hz}` : ' (long tone)'} Hz</span></div>
         {#if row.notes}<div class="small dim">{row.notes}</div>{/if}
@@ -1164,7 +1233,7 @@
   </div>
   <form onsubmit={saveToneOut}>
     <fieldset>
-      <legend>{toneOutForm.id ? 'Edit tone-out' : 'Add a tone-out'}</legend>
+      <legend>{toneOutForm.id ? 'Edit tone-out' : `Add a tone-out to ${toneTable?.name ?? 'the default table'}`}</legend>
       <label class="field"><span>Name</span><input bind:value={toneOutForm.name} maxlength="120" required placeholder="Station 5" /></label>
       <label class="field"><span>A tone (Hz)</span><input class="mono" type="number" inputmode="decimal" step="0.1" min="250" max="3200" bind:value={toneOutForm.a_hz} required /></label>
       <label class="field"><span>B tone (Hz)</span><input class="mono" type="number" inputmode="decimal" step="0.1" min="250" max="3200" bind:value={toneOutForm.b_hz} /><span class="hint">Empty for a single long tone.</span></label>

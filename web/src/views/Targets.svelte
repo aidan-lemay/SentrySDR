@@ -7,7 +7,7 @@
   import { clearAfter } from '../notice.svelte.js';
 
   const blank = () => ({
-    id: null, name: '', description: '', kind: 'audio', mhz: '', modulation: 'nfm', squelch: -40, volume_db: 0, tone_filter: 'medium', toneMode: 'off', toneCode: '', level_calls: true, decode_tone_outs: false,
+    id: null, name: '', description: '', kind: 'audio', mhz: '', modulation: 'nfm', squelch: -40, volume_db: 0, tone_filter: 'medium', toneMode: 'off', toneCode: '', level_calls: true, decode_tone_outs: false, tone_table_id: '',
     clearcut_enabled: false, clearcut_system_ref: '', clearcut_id: '', rdio_enabled: false, rdio_system_ref: '', rdio_talkgroup: '',
     broadcastify_enabled: false, broadcastify_system_ref: '', broadcastify_slot: '',
     channels: [], newChannel: '', airframes_enabled: false, feeds: blankFeeds(),
@@ -43,12 +43,14 @@
     eu: ['Europe', [131.525, 131.725, 131.825]],
   };
   const MAX_SPAN_MHZ = 2;
-  const MODE_NAMES = { nfm: 'NFM (12.5 kHz)', fm: 'FM (25 kHz)', adsb: 'ADS-B', ais: 'AIS', acars: 'ACARS', rtltcp: 'rtl_tcp', tuner: 'Tuner' };
-  // These frequencies are the standard ones each decoder listens on.
-  const FIXED = { adsb: { modulation: 'adsb', mhz: 1090 }, ais: { modulation: 'ais', mhz: 162 } };
+  const MODE_NAMES = { nfm: 'NFM (12.5 kHz)', fm: 'FM (25 kHz)', adsb: 'ADS-B', uat: 'UAT (978)', ais: 'AIS', acars: 'ACARS', rtltcp: 'rtl_tcp', tuner: 'Tuner' };
+  // These frequencies are the standard ones each decoder listens on. ADS-B picks its own band.
+  const ADSB_BANDS = { adsb: 1090, uat: 978 };
+  const FIXED = { ais: { modulation: 'ais', mhz: 162 } };
 
   let targets = $state([]);
   let systems = $state([]);
+  let toneTables = $state([]);
   // Tone squelch is stored as off, detect, ctcss:179.9 or dcs:023 (dcs:023N to require a polarity).
   const toneRule = (f) => (f.toneMode === 'ctcss' || f.toneMode === 'dcs') && f.toneCode ? `${f.toneMode}:${f.toneCode}` : f.toneMode === 'detect' ? 'detect' : 'off';
   function toneForm(rule) {
@@ -71,7 +73,7 @@
 
   async function refresh() {
     try {
-      [targets, systems] = await Promise.all([api('targets'), api('upload-systems').catch(() => [])]);
+      [targets, systems, toneTables] = await Promise.all([api('targets'), api('upload-systems').catch(() => []), api('tone-tables').catch(() => [])]);
     } catch (failure) {
       error = failure.message;
     }
@@ -124,12 +126,17 @@
     const audio = form.kind === 'audio';
     const body = {
       name: form.name, description: (form.description ?? '').trim(), kind: form.kind,
-      frequency_hz: form.kind === 'acars' ? channelsHz[0] : Math.round(Number(fixed ? fixed.mhz : form.mhz) * 1e6),
-      modulation: form.kind === 'acars' ? 'acars' : ['rtltcp', 'tuner'].includes(form.kind) ? form.kind : fixed ? fixed.modulation : form.modulation,
+      frequency_hz: form.kind === 'acars' ? channelsHz[0]
+        : form.kind === 'adsb' ? Math.round((ADSB_BANDS[form.modulation] ?? 1090) * 1e6)
+        : Math.round(Number(fixed ? fixed.mhz : form.mhz) * 1e6),
+      modulation: form.kind === 'acars' ? 'acars' : ['rtltcp', 'tuner'].includes(form.kind) ? form.kind
+        : form.kind === 'adsb' ? (ADSB_BANDS[form.modulation] ? form.modulation : 'adsb')
+        : fixed ? fixed.modulation : form.modulation,
       acars_channels: channelsHz, airframes_enabled: form.kind === 'acars' && form.airframes_enabled,
       feeds: feedsBody(form.kind, form.feeds),
       squelch: optionalNumber(form.squelch), volume_db: Number(form.volume_db || 0), tone_filter: form.tone_filter || 'off', tone_squelch: toneRule(form), level_calls: form.kind === 'audio' && Boolean(form.level_calls), decode_tone_outs: form.kind === 'audio' && Boolean(form.decode_tone_outs),
       clearcut_enabled: audio && Boolean(form.clearcut_enabled), clearcut_system_ref: optionalInt(form.clearcut_system_ref), clearcut_id: optionalInt(form.clearcut_id),
+      ...(audio && form.decode_tone_outs ? { tone_table_id: form.tone_table_id === '' ? null : Number(form.tone_table_id) } : {}),
       rdio_enabled: audio && Boolean(form.rdio_enabled), rdio_system_ref: optionalInt(form.rdio_system_ref), rdio_talkgroup: optionalInt(form.rdio_talkgroup),
       broadcastify_enabled: audio && Boolean(form.broadcastify_enabled), broadcastify_system_ref: optionalInt(form.broadcastify_system_ref), broadcastify_slot: optionalInt(form.broadcastify_slot),
     };
@@ -149,7 +156,7 @@
     form = {
       ...blank(), ...target, mhz: target.frequency_hz / 1e6,
       clearcut_enabled: Boolean(target.clearcut_enabled), clearcut_system_ref: target.clearcut_system_ref ?? '', clearcut_id: target.clearcut_id ?? '',
-      rdio_enabled: Boolean(target.rdio_enabled), rdio_system_ref: target.rdio_system_ref ?? '', rdio_talkgroup: target.rdio_talkgroup ?? '', volume_db: target.volume_db ?? 0, tone_filter: target.tone_filter ?? 'off', ...toneForm(target.tone_squelch), level_calls: Boolean(target.level_calls), decode_tone_outs: Boolean(target.decode_tone_outs),
+      rdio_enabled: Boolean(target.rdio_enabled), rdio_system_ref: target.rdio_system_ref ?? '', rdio_talkgroup: target.rdio_talkgroup ?? '', volume_db: target.volume_db ?? 0, tone_filter: target.tone_filter ?? 'off', ...toneForm(target.tone_squelch), level_calls: Boolean(target.level_calls), decode_tone_outs: Boolean(target.decode_tone_outs), tone_table_id: target.tone_table_id ?? '',
       broadcastify_enabled: Boolean(target.broadcastify_enabled), broadcastify_system_ref: target.broadcastify_system_ref ?? '', broadcastify_slot: target.broadcastify_slot ?? '',
       channels: (target.acars_channels ?? []).map((hz) => +(hz / 1e6).toFixed(4)), newChannel: '', airframes_enabled: Boolean(target.airframes_enabled),
       feeds: blankFeeds(target.feeds ?? {}),
@@ -215,15 +222,25 @@
       <span class="hint">Such as "Fire dispatch, county-wide".</span>
     </label>
     <label class="field"><span>Type</span>
-      <select bind:value={form.kind}>
+      <select bind:value={form.kind} onchange={(event) => { if (event.target.value === 'audio' && ADSB_BANDS[form.modulation]) form.modulation = 'nfm'; }}>
         <option value="audio">Voice calls</option>
-        <option value="adsb">ADS-B aircraft (1090 MHz)</option>
+        <option value="adsb">ADS-B aircraft (1090 or 978 MHz)</option>
         <option value="ais">AIS ships (162 MHz)</option>
         <option value="acars">ACARS aircraft messages</option>
         <option value="tuner">Tuner: tune around from the web, like GQRX</option>
         {#if isAdmin || form.kind === 'rtltcp'}<option value="rtltcp">rtl_tcp: raw samples for GQRX or SDR++</option>{/if}
       </select>
     </label>
+    {#if form.kind === 'adsb'}
+      <label class="field"><span>Band</span>
+        <select value={ADSB_BANDS[form.modulation] ? form.modulation : 'adsb'}
+                onchange={(event) => { form.modulation = event.target.value; form.mhz = ADSB_BANDS[event.target.value]; }}>
+          <option value="adsb">1090 MHz (readsb)</option>
+          <option value="uat">978 MHz UAT (dump978)</option>
+        </select>
+        <span class="hint">978 needs its own SDR. Next to a 1090 receiver on the same machine the two merge onto one map; alone, a 978 receiver runs its own readsb.</span>
+      </label>
+    {/if}
     {#if form.kind === 'acars'}
       <div class="field top"><span>Channels (MHz)</span>
         <div>
@@ -328,8 +345,17 @@
       {#if ['nfm', 'fm', 'am'].includes(form.modulation)}
         <div class="field"><span>Tone-outs</span>
           <label class="tick"><input type="checkbox" bind:checked={form.decode_tone_outs} /> Decode QC2 and long-tone pages</label>
-          <span class="hint">Named from Admin &gt; Tone-outs.</span>
+          <span class="hint">Matches heard pages to the agencies and tone pairs in the chosen tone table.</span>
         </div>
+        {#if form.decode_tone_outs}
+          <label class="field"><span>Tone table</span>
+            <select bind:value={form.tone_table_id}>
+              <option value="">Default</option>
+              {#each toneTables.filter((table) => !table.is_default) as table (table.id)}<option value={table.id}>{table.name}</option>{/each}
+            </select>
+            {#if !toneTables.length}<span class="hint">Named from Admin &gt; Tone-outs.</span>{/if}
+          </label>
+        {/if}
       {/if}
     {/if}
   </fieldset>
@@ -341,7 +367,7 @@
           {#each ADSB_AGGREGATORS as [id, label] (id)}<label class="tick"><input type="checkbox" value={id} bind:group={form.feeds.aggregators} /> {label}</label>{/each}
         </div>
       </div>
-      <p class="small dim form-buttons">readsb connects out; nothing is opened to the network.</p>
+      <p class="small dim form-buttons">readsb connects out; nothing is opened to the network.{#if form.modulation === 'uat'} A 978 receiver alone feeds these itself; merged into a 1090 receiver on the same machine, the 1090 target's feeds carry its data instead.{/if}</p>
       <div class="field"><span>FlightRadar24, FlightAware</span><label class="tick"><input type="checkbox" bind:checked={form.feeds.beastOn} /> Offer data to fr24feed or piaware</label></div>
       {#if form.feeds.beastOn}
         <label class="field"><span>Local port</span>

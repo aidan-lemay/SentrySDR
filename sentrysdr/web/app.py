@@ -1,6 +1,7 @@
 """FastAPI application and security middleware."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -90,7 +91,7 @@ class SecurityMiddleware:
         # prove its device key here or anyone could spool large files to disk.
         limit = MAX_API_BODY
         if path == CALL_UPLOAD_PATH:
-            if not self._valid_device_key(headers.get("authorization")):
+            if not await self._valid_device_key(headers.get("authorization")):
                 return await self._reject(scope, receive, send, 401, "Invalid device key")
             limit = MAX_CALL_BODY
         length = headers.get("content-length")
@@ -129,12 +130,17 @@ class SecurityMiddleware:
 
         await self.app(scope, receive_limited, send_with_headers)
 
-    def _valid_device_key(self, authorization: str | None) -> bool:
+    async def _valid_device_key(self, authorization: str | None) -> bool:
         if not authorization or not authorization.startswith("Bearer "):
             return False
-        with self.ctx.db() as session:
-            node = session.scalar(select(Node).where(Node.key_hash == hash_token(authorization[7:].strip())))
-            return node is not None and node.status == "active"
+
+        def lookup() -> bool:
+            with self.ctx.db() as session:
+                node = session.scalar(select(Node).where(Node.key_hash == hash_token(authorization[7:].strip())))
+                return node is not None and node.status == "active"
+
+        # The middleware runs on the event loop, so the DB query goes to a thread.
+        return await asyncio.to_thread(lookup)
 
     async def _reject(self, scope, receive, send, status: int, detail: str):
         if scope["type"] == "websocket":

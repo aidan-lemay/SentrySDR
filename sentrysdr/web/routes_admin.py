@@ -17,11 +17,11 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 
 from .. import acars, health, notify, security, toneouts, uploaders
 from ..context import SECRET_SETTINGS, SETTING_DEFAULTS
-from ..models import AuditLog, Ban, ToneOut, UploadSystem, Target, User, UserSession, UserWatch
+from ..models import AuditLog, Ban, ToneOut, ToneTable, UploadSystem, Target, User, UserSession, UserWatch
 from .deps import ALL_PERMISSIONS, admin_user, ctx_of, effective_permissions, get_db, ip_of
 from .routes_account import check_new_password, confirm_password, normalize_email, revoke_sessions
 
@@ -216,25 +216,99 @@ def remove_ban(ban_id: int, request: Request, admin: User = Depends(admin_user),
     return {"detail": "Removed"}
 
 
+# --- tone tables: named groups of tone-out rows, one per site's QC2 plan -----------------
+def tone_table_view(table: ToneTable) -> dict:
+    return {"id": table.id, "name": table.name, "is_default": table.is_default}
+
+
+def _default_tone_table_id(db) -> int:
+    table_id = db.scalar(select(ToneTable.id).where(ToneTable.is_default))
+    if table_id is None:
+        raise HTTPException(500, "No default tone table; restart the server to create one")
+    return table_id
+
+
+class ToneTableBody(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+def _check_tone_table(db, body: ToneTableBody, table_id: int | None = None) -> None:
+    other = db.scalar(select(ToneTable).where(ToneTable.name == body.name, ToneTable.id != (table_id or 0)))
+    if other:
+        raise HTTPException(409, f"A tone table named {body.name} already exists")
+
+
+@router.get("/tone-tables")
+def list_tone_tables(db=Depends(get_db)):
+    return [tone_table_view(t) for t in db.scalars(select(ToneTable).order_by(ToneTable.is_default.desc(), ToneTable.name))]
+
+
+@router.post("/tone-tables", status_code=201)
+def create_tone_table(body: ToneTableBody, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
+    _check_tone_table(db, body)
+    table = ToneTable(name=body.name, is_default=False)
+    db.add(table)
+    db.commit()
+    ctx_of(request).audit("tone_table.created", user=admin, ip=ip_of(request), target=table.name)
+    return tone_table_view(table)
+
+
+@router.put("/tone-tables/{table_id}")
+def rename_tone_table(table_id: int, body: ToneTableBody, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
+    table = db.get(ToneTable, table_id)
+    if table is None:
+        raise HTTPException(404, "Tone table not found")
+    _check_tone_table(db, body, table_id)
+    table.name = body.name
+    db.commit()
+    ctx_of(request).audit("tone_table.renamed", user=admin, ip=ip_of(request), target=table.name)
+    return tone_table_view(table)
+
+
+@router.delete("/tone-tables/{table_id}")
+def delete_tone_table(table_id: int, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
+    table = db.get(ToneTable, table_id)
+    if table is None:
+        raise HTTPException(404, "Tone table not found")
+    if table.is_default:
+        raise HTTPException(409, "The default tone table can't be deleted")
+    name = table.name
+    default_id = _default_tone_table_id(db)
+    db.execute(update(ToneOut).where(ToneOut.table_id == table_id).values(table_id=default_id))
+    db.execute(update(Target).where(Target.tone_table_id == table_id).values(tone_table_id=None))
+    db.delete(table)
+    db.commit()
+    ctx_of(request).audit("tone_table.deleted", user=admin, ip=ip_of(request), target=name)
+    return {"detail": "Deleted"}
+
+
 # --- tone-outs: the pages the master names ----------------------------------------------
 MAX_TONE_OUTS = 500
 
 
 def tone_out_view(row: ToneOut) -> dict:
-    return {"id": row.id, "name": row.name, "a_hz": row.a_hz, "b_hz": row.b_hz, "notes": row.notes}
+    return {"id": row.id, "table_id": row.table_id, "name": row.name, "a_hz": row.a_hz, "b_hz": row.b_hz, "notes": row.notes}
 
 
 class ToneOutBody(BaseModel):
+    table_id: int | None = None  # which named table the row is in; None is the default table
     name: str = Field(min_length=1, max_length=120)
     a_hz: float = Field(ge=toneouts.LOW_HZ, le=toneouts.HIGH_HZ)
     b_hz: float | None = Field(default=None, ge=toneouts.LOW_HZ, le=toneouts.HIGH_HZ)  # None: one long tone
     notes: str = Field(default="", max_length=300)
 
 
-def _check_tone_out(db, body: ToneOutBody, row_id: int | None = None) -> None:
+def _resolve_tone_table(db, body: ToneOutBody) -> int:
+    table_id = body.table_id if body.table_id is not None else _default_tone_table_id(db)
+    if db.get(ToneTable, table_id) is None:
+        raise HTTPException(422, f"Tone table {table_id} doesn't exist")
+    return table_id
+
+
+def _check_tone_out(db, body: ToneOutBody, table_id: int, row_id: int | None = None) -> None:
     if body.b_hz is not None and toneouts.close(body.b_hz, body.a_hz):
         raise HTTPException(422, "The A and B tones must differ by more than 1.5%, or a decoder can't tell them apart")
-    for other in db.scalars(select(ToneOut).where(ToneOut.id != (row_id or 0))):
+    for other in db.scalars(select(ToneOut).where(ToneOut.table_id == table_id, ToneOut.id != (row_id or 0))):
         if (other.b_hz is None) == (body.b_hz is None) and toneouts.close(body.a_hz, other.a_hz) \
                 and (body.b_hz is None or toneouts.close(body.b_hz, other.b_hz)):
             raise HTTPException(409, f"{other.name} has the same tones, within 1.5%")
@@ -249,8 +323,9 @@ def list_tone_outs(db=Depends(get_db)):
 def create_tone_out(body: ToneOutBody, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
     if db.scalar(select(func.count()).select_from(ToneOut)) >= MAX_TONE_OUTS:
         raise HTTPException(409, f"At most {MAX_TONE_OUTS} tone-outs")
-    _check_tone_out(db, body)
-    row = ToneOut(**body.model_dump())
+    table_id = _resolve_tone_table(db, body)
+    _check_tone_out(db, body, table_id)
+    row = ToneOut(**{**body.model_dump(), "table_id": table_id})
     db.add(row)
     db.commit()
     ctx_of(request).audit("tone_out.created", user=admin, ip=ip_of(request), target=row.name)
@@ -262,8 +337,9 @@ def update_tone_out(row_id: int, body: ToneOutBody, request: Request, admin: Use
     row = db.get(ToneOut, row_id)
     if row is None:
         raise HTTPException(404, "Tone-out not found")
-    _check_tone_out(db, body, row_id)
-    for key, value in body.model_dump().items():
+    table_id = _resolve_tone_table(db, body)
+    _check_tone_out(db, body, table_id, row_id)
+    for key, value in {**body.model_dump(), "table_id": table_id}.items():
         setattr(row, key, value)
     db.commit()
     ctx_of(request).audit("tone_out.updated", user=admin, ip=ip_of(request), target=row.name)
@@ -306,7 +382,8 @@ def import_tone_outs(body: ToneOutImport, request: Request, admin: User = Depend
             problems.append(f"Line {number}: needs a name, an A tone and maybe a B tone, in Hz")
             continue
         try:
-            _check_tone_out(db, row)
+            table_id = _resolve_tone_table(db, row)
+            _check_tone_out(db, row, table_id)
         except HTTPException as exc:
             if exc.status_code == 409:
                 skipped += 1
@@ -316,7 +393,7 @@ def import_tone_outs(body: ToneOutImport, request: Request, admin: User = Depend
         if db.scalar(select(func.count()).select_from(ToneOut)) >= MAX_TONE_OUTS:
             problems.append(f"Stopped at line {number}: at most {MAX_TONE_OUTS} tone-outs")
             break
-        db.add(ToneOut(**row.model_dump()))
+        db.add(ToneOut(**{**row.model_dump(), "table_id": table_id}))
         db.flush()
         added += 1
     db.commit()

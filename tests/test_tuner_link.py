@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import struct
+import threading
 
 import pytest
 
 pytest.importorskip("numpy")
 
-from sentrysdr import tuner_session  # noqa: E402
+from sentrysdr import tuner_hub, tuner_session  # noqa: E402
 from sentrysdr.tuner_hub import QUEUE_SIZE, WATERFALL_ROOM, TunerError, TunerHub  # noqa: E402
 from sentrysdr.web.routes_nodes import decode_tuner_frame  # noqa: E402
 
@@ -31,7 +33,9 @@ server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEAD
 server.bind(("127.0.0.1", port)); server.listen(1)
 conn, _ = server.accept()
 conn.sendall(b"RTL0" + struct.pack(">II", 5, 29))
+rate = int(args[args.index("-s") + 1]) if "-s" in args else 2_048_000  # the stream starts at the rate rtl_tcp was given
 def commands():
+    global rate
     while True:
         data = b""
         while len(data) < 5:
@@ -39,18 +43,20 @@ def commands():
             if not chunk: return
             data += chunk
         cmd, value = struct.unpack(">BI", data)
+        if cmd == 2: rate = value  # a rate command changes the stream, as the real one's does
         log.write(f"cmd {cmd} {value}\n"); log.flush()
 threading.Thread(target=commands, daemon=True).start()
-rate = 2048000
 n = 102400
-phase = 0.0
-step = 2 * math.pi * 100000 / rate
-block = bytearray(2 * n)
-for i in range(n):
-    block[2 * i] = int(127.5 + 60 * math.cos(phase + i * step))
-    block[2 * i + 1] = int(127.5 + 60 * math.sin(phase + i * step))
+block, block_rate = b"", 0
 try:
     while True:
+        if block_rate != rate:  # the carrier stays 100 kHz above center at whatever rate is set
+            step = 2 * math.pi * 100000 / rate
+            block = bytearray(2 * n)
+            for i in range(n):
+                block[2 * i] = int(127.5 + 60 * math.cos(i * step))
+                block[2 * i + 1] = int(127.5 + 60 * math.sin(i * step))
+            block_rate = rate
         conn.sendall(block)
         time.sleep(n / rate)
 except OSError:
@@ -89,7 +95,7 @@ async def test_a_tuner_streams_and_takes_commands(tmp_path, fake_rtl_tcp):
         assert listener == 7 and 15_000 < rate < 17_000 and channels == 1 and level > -20 and is_open
         row = next(d for _, k, d in out if k == "frame" and d[:1] == b"W")
         center, sample_rate = struct.unpack_from("<QI", row, 1)
-        assert center == 145_000_000 and sample_rate == 2_048_000 and len(row) == 13 + 1024
+        assert center == 145_000_000 and sample_rate == 1_536_000 and len(row) == 13 + 1024
         assert await wait_for(lambda: any(k == "json" and d.get("t") == "rx" and d["listener"] == 7 for _, k, d in out))
         # Steering it reaches rtl_tcp as its own commands.
         sup.tuner_command("SER1", {"op": "center", "hz": 146_000_000})
@@ -308,6 +314,106 @@ def test_tuner_permission_can_be_granted(ctx, app, admin):
     me = lee.get("/api/me").json()
     admin.patch(f"/api/admin/users/{me['id']}", json={"perm_overrides": {"tuner": True}}).raise_for_status()
     assert lee.get("/api/tuners").status_code == 200
+
+
+# --- ghost listeners ------------------------------------------------------------------------------
+async def test_a_ghost_room_stays_until_its_final_sync_lands(monkeypatch):
+    """A last sync the node never heard means the room stays and run() retries until it does."""
+    monkeypatch.setattr(tuner_hub, "SYNC_SECONDS", 0.01)
+    sent, deliver = [], [True]
+    def send(node, serial, command):
+        sent.append(command)
+        return deliver[0]
+    hub = TunerHub(send)
+    key = (1, "S")
+    viewer = hub.join(key, 1, "Ada", is_admin=False)
+    deliver[0] = False
+    hub.leave(key, viewer)
+    assert {"op": "leave", "listener": viewer.id} in sent
+    assert sent[-1] == {"op": "sync", "watching": False, "listeners": {}}  # attempted, but lost
+    assert key in hub.rooms  # the node hasn't heard watching:false, so the session keeps running
+    deliver[0] = True
+    task = asyncio.create_task(hub.run())
+    try:
+        assert await wait_for(lambda: key not in hub.rooms)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    assert sent[-1] == {"op": "sync", "watching": False, "listeners": {}}
+
+
+async def test_a_ghost_room_is_reaped_even_when_the_link_never_comes_back(monkeypatch):
+    monkeypatch.setattr(tuner_hub, "SYNC_SECONDS", 0.01)
+    hub = TunerHub(lambda *_: False)  # nothing is ever delivered
+    key = (1, "S")
+    viewer = hub.join(key, 1, "Ada", is_admin=False)
+    hub.leave(key, viewer)
+    assert key in hub.rooms
+    task = asyncio.create_task(hub.run())
+    try:
+        assert await wait_for(lambda: key not in hub.rooms)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+# --- bad and wedged rtl_tcp ---------------------------------------------------------------------
+def serve_once(port: int, payload: bytes) -> threading.Event:
+    """A one-connection server that sends `payload` and then (for the stall test) nothing."""
+    done = threading.Event()
+
+    def serve():
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", port))
+        server.listen(1)
+        ready.set()
+        conn, _ = server.accept()
+        conn.sendall(payload)
+        done.wait(30)
+        conn.close()
+        server.close()
+
+    ready = threading.Event()
+    threading.Thread(target=serve, daemon=True).start()
+    assert ready.wait(5)
+    return done
+
+
+async def test_a_stranger_on_the_port_is_refused():
+    """After free_port()'s race, something else on the port must error the session, not stream."""
+    port = tuner_session.free_port()
+    done = serve_once(port, b"HTTP/1.1 400 Bad")  # not the RTL0 magic
+    session = tuner_session.TunerSession(port, 145_000_000, 2_048_000, None, lambda *a: None,
+                                         asyncio.get_running_loop())
+    session.start()
+    try:
+        assert await wait_for(lambda: session.error or not session.alive())
+        assert "isn't rtl_tcp" in session.error
+    finally:
+        done.set()
+
+
+async def test_a_stalled_rtl_tcp_errors_out_while_watched(monkeypatch):
+    """A stick that stops sending samples must surface an error, not a frozen waterfall."""
+    monkeypatch.setattr(tuner_session, "SILENCE_SECONDS", 1.0)
+    port = tuner_session.free_port()
+    done = serve_once(port, b"RTL0" + struct.pack(">II", 5, 29))  # good header, then silence
+    session = tuner_session.TunerSession(port, 145_000_000, 2_048_000, None, lambda *a: None,
+                                         asyncio.get_running_loop())
+    session.start()
+    session.watching = True
+    try:
+        assert await wait_for(lambda: session.error or not session.alive(), timeout=15)
+        assert "stopped sending samples" in session.error
+    finally:
+        done.set()
 
 
 # --- a slave's side ------------------------------------------------------------------------------

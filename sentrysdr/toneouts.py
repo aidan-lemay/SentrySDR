@@ -24,6 +24,7 @@ LOW_HZ, HIGH_HZ = 250.0, 3200.0  # QC2's tones run from about 288 to 2900 Hz
 PURITY = 0.6  # the share of a frame's power in the one tone
 STEADY = 0.012  # frames within 1.2% of the run's pitch belong to it
 GAP_FRAMES = 3  # a run survives this many odd frames (150 ms): fading, a click
+CLEAR_HZ = 1000.0  # many systems follow a page with a fixed tone that resets the alerting receivers
 A_MIN, A_MAX = 0.6, 2.5  # QC2: A for about 1 s, then B for about 3 s
 B_MIN = 1.8
 LONG_MIN = 4.5  # one long tone on its own: a group or all-call page
@@ -38,6 +39,7 @@ class Run:
     hz: float
     frames: int
     misses: int = 0
+    end: float = 0.0  # where the run really stopped, fade frames included: set by _end_run
 
     @property
     def seconds(self) -> float:
@@ -97,8 +99,12 @@ class Detector:
             self.run = Run(at, hz, 1)
 
     def _end_run(self) -> None:
-        if self.run is not None and self.run.seconds >= A_MIN:
-            self.runs.append(self.run)
+        if self.run is not None:
+            # The run kept going through its missed frames (a fading tone), so it ends where
+            # the frame that outlasted the gaps finishes, not where the last match did.
+            self.run.end = self.frames * FRAME_SECONDS
+            if self.run.seconds >= A_MIN:
+                self.runs.append(self.run)
         self.run = None
 
     def pages(self) -> list[dict]:
@@ -108,16 +114,32 @@ class Detector:
         while i < len(runs) and len(found) < MAX_PAGES:
             first = runs[i]
             following = runs[i + 1] if i + 1 < len(runs) else None
-            gap = following.start - (first.start + first.seconds) if following else None
+            # From where the A run really ended: fade frames at its tail elapse inside the run,
+            # and first.start + first.seconds misses them, reading the gap too long.
+            gap = following.start - first.end if following else None
             if (following is not None and A_MIN <= first.seconds <= A_MAX and following.seconds >= B_MIN
                     and gap is not None and gap <= BETWEEN_MAX and abs(following.hz - first.hz) > STEADY * first.hz):
-                found.append({"a": round(first.hz, 1), "b": round(following.hz, 1), "at": round(first.start, 2)})
+                page = {"a": round(first.hz, 1), "b": round(following.hz, 1), "at": round(first.start, 2)}
                 i += 2
+                third = runs[i] if i < len(runs) else None
+                if third is not None and _is_clear(third, following):
+                    page["clear"] = True
+                    i += 1  # not an A of some later page: it closed this one
+                found.append(page)
                 continue
             if first.seconds >= LONG_MIN:
-                found.append({"a": round(first.hz, 1), "b": None, "at": round(first.start, 2)})
+                page = {"a": round(first.hz, 1), "b": None, "at": round(first.start, 2)}
+                if following is not None and _is_clear(following, first):
+                    page["clear"] = True
+                    i += 1
+                found.append(page)
             i += 1
         return found
+
+
+def _is_clear(run: "Run", after: "Run") -> bool:
+    """The page's third tone: fixed at CLEAR_HZ and close behind the one it resets."""
+    return abs(run.hz - CLEAR_HZ) <= MATCH * CLEAR_HZ and run.start - after.end <= BETWEEN_MAX
 
 
 HYSTERESIS = 0.7  # of the frame's RMS: a rise counts from below -h to above +h, so noise can't add any
@@ -169,9 +191,9 @@ def clean_pages(raw) -> list[dict]:
         except (KeyError, TypeError, ValueError):
             continue
         if LOW_HZ <= a <= HIGH_HZ and (b is None or LOW_HZ <= b <= HIGH_HZ) and 0 <= at <= 86400:
-            pages.append({"a": round(a, 1), "b": None if b is None else round(b, 1), "at": round(at, 2)})
+            pages.append({"a": round(a, 1), "b": None if b is None else round(b, 1), "at": round(at, 2),
+                          **({"clear": True} if page.get("clear") is True else {})})
     return pages
-
 
 def close(heard: float, listed: float) -> bool:
     return abs(heard - listed) <= MATCH * listed
@@ -195,4 +217,6 @@ def match(pages: list[dict], table) -> list[dict]:
 
 def describe(page: dict) -> str:
     tones = f"{page['a']:g}" + (f" / {page['b']:g}" if page.get("b") else "") + " Hz"
+    if page.get("clear"):
+        tones += ", then clear"  # the reset tone that followed the page
     return f"{page['name']} ({tones})" if page.get("name") else f"Unknown tone-out ({tones})"

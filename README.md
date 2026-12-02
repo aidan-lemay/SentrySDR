@@ -2,7 +2,7 @@
 
 Self-hosted radio monitoring. SentrySDR tunes RTL-SDR receivers, records each transmission as a separate call, and gives approved users a PWA for live listening, recordings, schedules, and aircraft and ship maps.
 
-It supervises existing tools instead of reimplementing them: `rtl_fm`, `ffmpeg`, `readsb` and tar1090, `AIS-catcher`, `dsd-fme` and `acarsdec`. It can also upload calls to Broadcastify Calls, RDIO Scanner and ClearCut, and share aircraft, ship and ACARS data with community services.
+It supervises existing tools instead of reimplementing them: `rtl_fm`, `ffmpeg`, `readsb` and tar1090, `AIS-catcher`, `dsd-fme`, `acarsdec` and (for 978 MHz UAT) `dump978-fa`. It can also upload calls to Broadcastify Calls, RDIO Scanner and ClearCut, and share aircraft, ship and ACARS data with community services.
 
 ## How it fits together
 
@@ -29,7 +29,7 @@ git clone <this repository> SentrySDR && cd SentrySDR
 sudo ./scripts/install.sh master --with-decoders   # leave out --with-decoders for voice calls only
 ```
 
-The script installs packages, creates the `sentrysdr` user, copies the application to `/opt/sentrysdr`, installs the exact tested Python packages from `requirements.lock`, builds the web interface, and installs the systemd service. It doesn't start anything. `--with-decoders` also builds readsb, tar1090, AIS-catcher, dsd-fme and acarsdec into `/opt/sentrysdr/.vendor`; without them, ADS-B, AIS, digital voice and ACARS targets show a fault.
+The script installs packages, creates the `sentrysdr` user, copies the application to `/opt/sentrysdr`, installs the exact tested Python packages from `requirements.lock`, builds the web interface, and installs the systemd service. It doesn't start anything. `--with-decoders` also builds readsb, tar1090, AIS-catcher, dsd-fme, acarsdec and dump978-fa into `/opt/sentrysdr/.vendor`; without them, ADS-B, AIS, digital voice and ACARS targets show a fault.
 
 1. **Find your SDRs:** `sudo -u sentrysdr /opt/sentrysdr/.venv/bin/python -m sentrysdr -c /etc/sentrysdr/sentrysdr.toml list-sdrs`. It prints a line to paste into the configuration.
 2. **Configure:** edit `/etc/sentrysdr/sentrysdr.toml`. At least set `sdr.serials`, `server.public_url` (the address people will use), `server.timezone`, and `[proxy]` to match how you publish it (see [Publishing the master](#publishing-the-master)). The [example](config/master.example.toml) explains each setting.
@@ -246,6 +246,7 @@ When a tool stops for any other reason, the fault shows its last few lines of ou
 - **Live:** **Listen** on the Sources page plays an SDR as it hears it.
 - **Autoplay:** tick **Autoplay new calls** on the Recordings page, or in an SDR's **Calls** list on the Sources page, and each new call plays once it's finished, one after another. On the Recordings page it follows the current search. Untick it, or leave the page, and it stops.
 - **Scanner:** the Scanner page plays new calls from the channels you tick, like a scanner. **Hold** stays on the channel that's playing, **Skip** moves to the next call, and **Just played** lists the last ten. Your channels are remembered in that browser.
+- **Tone chips:** a call heard on a target with tone squelch or tone-outs shows what it carried as a chip: its CTCSS tone, DCS code, or the named tone-out it matched. Select a chip to filter the list to calls carrying that tone.
 
 Only calls that finish after you start are played, never a backlog. Browsers only play sound after a click on the page, so autoplay starts from the tick or **Start scanning**; if one still blocks it, select **Play** once.
 
@@ -542,9 +543,9 @@ A target's **Even out each call's level** brings every recorded call to the same
 
 ### Tone-outs
 
-A target set to **Decode tone-outs** finds fire and EMS pages in its calls: two-tone sequential pages (Motorola Quick Call II and the like, an A tone for about a second then a B tone for about three) and single long tones. Each one is named from **Admin > Tone-outs**, tagged on the recording, and emailed to anyone who follows it.
+A target set to **Decode tone-outs** finds fire and EMS pages in its calls: two-tone sequential pages (Motorola Quick Call II and the like, an A tone for about a second then a B tone for about three) and single long tones. A page followed by its reset tone — a 1000 Hz clear, as many systems send — is kept with the page and shown on its chip, and never mistaken for the start of another. Each one is named from the target's tone table, tagged on the recording, and emailed to anyone who follows it.
 
-- **Admin > Tone-outs:** each station's or group's name, A tone and B tone (none for a long tone). Paste a CSV to add many: name, A, B, notes. A heard tone matches a listed one within 1.5%, as most decoders do. A page that matches nothing is still tagged, as an unknown tone-out with its tones, so you can add it.
+- **Admin > Tone-outs:** tone-outs live in named tables, each holding the agencies and tone pairs for one place or set of channels. A target that decodes tone-outs picks its table on the Targets page, and its heard pages are named from that table. Existing setups start with everything in a **Default** table, which can't be renamed or deleted. Each entry has a name, A tone and B tone (none for a long tone). Paste a CSV to add many: name, A, B, notes. A heard tone matches a listed one within 1.5%, as most decoders do. A page that matches nothing is still tagged, as an unknown tone-out with its tones, so you can add it.
 - **Alert settings > Tone-outs to email about:** follow particular tone-outs, or any. These emails go as soon as the call is saved, without waiting for your gap between emails, as emergencies do.
 - **When:** the page is found while the call is on air, and the email can go once the call ends and is saved. A long dispatch after the tones delays it by that long.
 - **CPU:** a pitch check every 50 ms plus a purity check, about 6 ms a second of audio on a laptop, only while a call is on air, and only on targets with it on. Off costs nothing.

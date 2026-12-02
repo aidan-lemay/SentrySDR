@@ -98,6 +98,40 @@ def test_pages_from_a_slave_are_checked():
     assert toneouts.clean_pages("junk") == []
 
 
+# --- the page's third tone: the clear that resets the receivers --------------------------------
+def test_a_page_followed_by_its_clear_tone():
+    """Some systems end the page with a fixed 1000 Hz reset; it belongs to the page it closed."""
+    call = np.concatenate([voice(0.5), tone(853.5, 1.0), tone(1421.7, 3.0), tone(1000.0, 1.0), voice(1.0)])
+    pages = heard(call)
+    assert len(pages) == 1
+    assert pages[0]["a"] == pytest.approx(853.5, rel=0.02) and pages[0]["b"] == pytest.approx(1421.7, rel=0.02)
+    assert pages[0]["clear"] is True
+
+
+def test_the_clear_cannot_be_mistaken_for_the_next_pages_a():
+    """Without recognising the clear, it could pair with a later long tone as a phantom page."""
+    call = np.concatenate([tone(853.5, 1.0), tone(1421.7, 3.0), tone(1000.0, 1.0), tone(647.5, 5.0)])
+    pages = heard(call)
+    assert len(pages) == 2
+    assert pages[0]["clear"] is True and pages[0]["b"] == pytest.approx(1421.7, rel=0.02)
+    assert pages[1]["b"] is None and pages[1]["a"] == pytest.approx(647.5, rel=0.02)
+    assert "clear" not in pages[1]
+
+
+def test_a_long_tone_page_can_be_cleared_too():
+    call = np.concatenate([tone(647.5, 5.0), tone(1000.0, 1.0), voice(1.0)])
+    pages = heard(call)
+    assert len(pages) == 1 and pages[0]["b"] is None and pages[0]["clear"] is True
+
+
+def test_the_clear_flag_survives_a_slaves_report():
+    cleaned = toneouts.clean_pages([{"a": 853.5, "b": 1421.7, "at": 1.0, "clear": True},
+                                   {"a": 647.5, "b": None, "at": 2.0, "clear": "junk"}])
+    assert cleaned[0]["clear"] is True and "clear" not in cleaned[1]
+    assert toneouts.describe({"a": 853.5, "b": 1421.7, "clear": True, "name": "County Fire"}) == \
+        "County Fire (853.5 / 1421.7 Hz, then clear)"
+
+
 # --- the table ----------------------------------------------------------------------
 def test_admins_keep_the_table(admin, operator):
     made = admin.post("/api/admin/tone-outs", json={"name": "Station 5", "a_hz": 1006.9, "b_hz": 1530.0})
@@ -242,3 +276,76 @@ def test_a_spec_only_decodes_for_analog_audio():
     base = {"recorder_id": 1, "source_id": 1, "target_id": 1, "frequency_hz": 453_750_000, "modulation": "nfm", "tone_outs": True}
     assert pipelines.sanitize_spec(base)["tone_outs"] is True
     assert pipelines.sanitize_spec({**base, "modulation": "dmr"})["tone_outs"] is False
+
+
+def test_a_fade_at_the_end_of_a_doesnt_break_the_pair():
+    """The A tone fades for a few frames, then a half-second gap: the fade frames elapse
+    inside the A run, so measuring the gap from its last matched frame reads it too long
+    and a real page is dropped."""
+    pages = heard(np.concatenate([tone(1006.9, 1.0), tone(None, 0.5), tone(1530.0, 3.0)]))
+    assert [(round(p["a"]), round(p["b"])) for p in pages] == [(1007, 1530)]
+
+
+# --- named tables ----------------------------------------------------------------------
+def test_rows_land_in_their_table(admin, operator):
+    default = admin.get("/api/admin/tone-tables").json()
+    assert default == [{"id": default[0]["id"], "name": default[0]["name"], "is_default": True}]
+    table = admin.post("/api/admin/tone-tables", json={"name": "Station A"}).json()
+    row = admin.post("/api/admin/tone-outs", json={"table_id": table["id"], "name": "Station 5", "a_hz": 1006.9, "b_hz": 1530.0}).json()
+    assert row["table_id"] == table["id"]
+    # No table given: the row goes to the default table, and the same tones are fine there.
+    plain = admin.post("/api/admin/tone-outs", json={"name": "Station 5", "a_hz": 1006.9, "b_hz": 1530.0}).json()
+    assert plain["table_id"] == default[0]["id"]
+    listed = admin.get("/api/admin/tone-outs").json()
+    assert {r["table_id"] for r in listed if r["name"] == "Station 5"} == {table["id"], default[0]["id"]}
+    # A table name must be unique, and a row can't point at a table that isn't there.
+    assert admin.post("/api/admin/tone-tables", json={"name": "Station A"}).status_code == 409
+    assert admin.put(f"/api/admin/tone-tables/{table['id']}", json={"name": "Dispatch"}).json()["name"] == "Dispatch"
+    assert admin.post("/api/admin/tone-outs", json={"table_id": 9999, "name": "No", "a_hz": 700.0}).status_code == 422
+    assert operator.get("/api/admin/tone-tables").status_code in (401, 403)
+
+
+def test_deleting_a_table_moves_its_rows_and_targets(admin, ctx, operator, tmp_path):
+    table = admin.post("/api/admin/tone-tables", json={"name": "Station B"}).json()
+    default = admin.get("/api/admin/tone-tables").json()[0]
+    row = admin.post("/api/admin/tone-outs", json={"table_id": table["id"], "name": "Station 9", "a_hz": 1153.4, "b_hz": 1305.4}).json()
+    make_target(admin, "Dispatch", decode_tone_outs=True, tone_table_id=table["id"])
+    assert admin.delete(f"/api/admin/tone-tables/{table['id']}").status_code == 200
+    assert admin.get("/api/admin/tone-outs").json()[0]["table_id"] == default["id"]
+    view = next(t for t in admin.get("/api/targets").json() if t["name"] == "Dispatch")
+    assert view["tone_table_id"] is None and view["tone_table_name"] is None
+    assert admin.delete(f"/api/admin/tone-tables/{default['id']}").status_code == 409
+
+
+def test_a_target_picks_its_table(admin, operator):
+    table = admin.post("/api/admin/tone-tables", json={"name": "Station C"}).json()
+    target = make_target(admin, "Dispatch", decode_tone_outs=True, tone_table_id=table["id"])
+    view = next(t for t in admin.get("/api/targets").json() if t["id"] == target)
+    assert view["tone_table_id"] == table["id"] and view["tone_table_name"] == "Station C"
+    # Only a target that decodes tone-outs may pick a table, and the table must exist.
+    bad = admin.post("/api/targets", json={"name": "Plain", "frequency_hz": 444_444_000, "tone_table_id": table["id"]})
+    assert bad.status_code == 422
+    missing = admin.post("/api/targets", json={"name": "Gone", "frequency_hz": 444_444_000, "decode_tone_outs": True, "tone_table_id": 9999})
+    assert missing.status_code == 422 and "9999" in missing.json()["detail"]
+    assert operator.post("/api/targets", json={
+        "name": "Op", "frequency_hz": 444_444_000, "decode_tone_outs": True, "tone_table_id": table["id"]}).status_code == 201
+
+
+def test_pages_are_named_from_the_target_table_only(admin, ctx, tmp_path):
+    table_b = admin.post("/api/admin/tone-tables", json={"name": "Station D"}).json()
+    admin.post("/api/admin/tone-outs", json={"name": "Station 5", "a_hz": 1006.9, "b_hz": 1530.0})
+    admin.post("/api/admin/tone-outs", json={"table_id": table_b["id"], "name": "Batavia", "a_hz": 1006.9, "b_hz": 1530.0})
+    target = make_target(admin, "Dispatch", decode_tone_outs=True, tone_table_id=table_b["id"])
+    call = store_with_pages(ctx, tmp_path, target, [{"a": 1008.1, "b": 1531.0, "at": 0.4}])
+    with ctx.db() as session:
+        assert session.get(Recording, call).tone_outs[0]["name"] == "Batavia"
+    # A target with no table falls back to the default, which holds Station 5.
+    plain = make_target(admin, "Fallback", decode_tone_outs=True)
+    call = store_with_pages(ctx, tmp_path, plain, [{"a": 1008.1, "b": 1531.0, "at": 0.4}], name="Fallback")
+    with ctx.db() as session:
+        assert session.get(Recording, call).tone_outs[0]["name"] == "Station 5"
+
+
+def test_operators_read_the_tone_table_list(admin, operator, listener):
+    assert operator.get("/api/tone-tables").status_code == 200
+    assert listener.get("/api/tone-tables").status_code == 200

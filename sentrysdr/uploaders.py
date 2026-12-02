@@ -22,11 +22,14 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import pipelines
+from . import aio, pipelines
 
 log = logging.getLogger("sentrysdr.uploaders")
 
 UPLOAD_TIMEOUT = httpx.Timeout(60.0, connect=15.0)
+# How long a conversion to m4a may take before it counts as hung.
+CONVERSION_TIMEOUT = 60.0
+BROADCASTIFY_REPLY_BYTES = 2000
 # Broadcastify takes calls only within about a minute, so a slow answer is as bad as none.
 BROADCASTIFY_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 TRANSCRIBE_TIMEOUT = httpx.Timeout(180.0, connect=15.0)
@@ -77,6 +80,21 @@ def _check(destination: str, response: httpx.Response) -> None:
         raise UploadError(f"{destination} returned HTTP {response.status_code}")
 
 
+async def _capped_post(client: httpx.AsyncClient, url: str, **kwargs) -> str:
+    """POST and read at most the first BROADCASTIFY_REPLY_BYTES of the reply: replies get
+    sliced anyway, so a hostile endpoint must not make us buffer its whole body."""
+    async with client.stream("POST", url, **kwargs) as response:
+        if response.status_code != 200:
+            # Response bodies may echo credentials, so only the status is recorded.
+            raise UploadError(f"Broadcastify returned HTTP {response.status_code}")
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body += chunk
+            if len(body) >= BROADCASTIFY_REPLY_BYTES:
+                break
+    return body.decode(response.encoding or "utf-8", errors="replace")[:2000]
+
+
 async def send_rdio(client: httpx.AsyncClient, server: str, api_key: str, system_id: int, recording, target, audio: Path) -> None:
     with audio.open("rb") as handle:
         response = await client.post(
@@ -94,7 +112,13 @@ async def send_clearcut(cfg, client: httpx.AsyncClient, server: str, api_key: st
             *pipelines.m4a_args(cfg, str(audio), str(m4a)),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
-        if await proc.wait() != 0:
+        try:
+            code = await aio.wait_for(proc.wait(), CONVERSION_TIMEOUT)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise UploadError("audio conversion timed out") from None
+        if code != 0:
             raise UploadError("could not convert audio for ClearCut")
         with m4a.open("rb") as handle:
             response = await client.post(
@@ -162,16 +186,21 @@ async def send_broadcastify(cfg, client: httpx.AsyncClient, server: str, system_
             *pipelines.broadcastify_audio_args(cfg, str(audio), str(m4a)),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
-        if await proc.wait() != 0:
+        try:
+            code = await aio.wait_for(proc.wait(), CONVERSION_TIMEOUT)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise UploadError("audio conversion timed out") from None
+        if code != 0:
             raise UploadError("could not convert audio for Broadcastify")
         metadata = broadcastify_metadata(recording, target)
-        response = await client.post(
-            server,
+        text = await _capped_post(
+            client, server,
             data=broadcastify_form(recording, target, metadata, system_id, api_key),
             files={"metadata": ("call_meta.json", json.dumps(metadata), "application/json")},
         )
-        _check("Broadcastify", response)
-        code, _, reply = response.text[:2000].strip().partition(" ")
+        code, _, reply = text.strip().partition(" ")
         if code == "1" and reply.startswith("SKIPPED"):
             return f"Skipped by Broadcastify: {_clean_reply(reply, api_key)}"
         if code == "1" and reply.startswith("No-Freq-Table-Entry"):
@@ -218,11 +247,10 @@ async def _put_audio(client: httpx.AsyncClient, url: str, audio: bytes) -> None:
 
 async def broadcastify_test(client: httpx.AsyncClient, server: str, system_id: int, api_key: str) -> str:
     """Broadcastify's credential check. It sends no call. Returns its reply as text."""
-    response = await client.post(server, files={
+    text = await _capped_post(client, server, files={
         "test": (None, "1"), "apiKey": (None, api_key), "systemId": (None, str(system_id)),
     })
-    _check("Broadcastify", response)
-    return _clean_reply(response.text[:2000], api_key) or "(an empty reply)"
+    return _clean_reply(text, api_key) or "(an empty reply)"
 
 
 async def _json_request(client: httpx.AsyncClient, method: str, url: str, params: dict, timeout=UPLOAD_TIMEOUT):
