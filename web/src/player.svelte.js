@@ -51,6 +51,11 @@ export class CallPlayer {
       .filter((call) => call.ended_at > this.#since && !this.#seen.has(call.id))
       .sort((a, b) => a.ended_at - b.ended_at);
     for (const call of fresh) this.#seen.add(call.id);
+    if (this.#seen.size > 5000) {
+      // Cap the seen set, or it grows for the page's lifetime: keep the newest calls.
+      const keep = [...this.#seen].slice(-2500);
+      this.#seen = new Set(keep);
+    }
     if (!fresh.length) return;
     this.queue = [...this.queue, ...fresh].slice(-MAX_QUEUE);  // a busy channel left playing mustn't pile up forever
     if (!this.current) this.#next();

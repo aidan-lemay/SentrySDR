@@ -20,7 +20,7 @@ from .pipelines import PCM_RATE, audio_stages
 
 # Sample rates an RTL-SDR can do, in Hz, that the tuner offers.
 SAMPLE_RATES = (250_000, 1_024_000, 1_536_000, 1_800_000, 2_048_000, 2_400_000)
-DEFAULT_RATE = 2_048_000
+DEFAULT_RATE = 1_536_000  # the widest span a slow machine (and its tunnel) stays smooth at
 MODES = ("nfm", "am", "wfm", "wfm_stereo", "usb", "lsb", "cw")
 # Each mode: default bandwidth, the range it can be set to, and the receiver's own rate.
 MODE_SETTINGS = {

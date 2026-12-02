@@ -17,7 +17,7 @@ from .. import emergencies, aio, capabilities, coverage, feeds, pipelines, sched
 from ..config import SERIAL_RE
 from ..context import Context
 from ..engine import MeasureError
-from ..models import ANTENNA_UNITS, Antenna, UploadSystem, Node, Recorder, SdrProfile, Source, Target, User, free_rtl_tcp_port, now
+from ..models import ANTENNA_UNITS, Antenna, ToneTable, UploadSystem, Node, Recorder, SdrProfile, Source, Target, User, free_rtl_tcp_port, now
 from .deps import admin_user, ctx_of, current_user, effective_permissions, get_db, ip_of, require
 from .routes_messages import annotate_aircraft
 
@@ -203,7 +203,7 @@ def _source_view(ctx: Context, db, source: Source, winners: dict, recorders: lis
         "cap_min_hz": source.cap_min_hz, "cap_max_hz": source.cap_max_hz, "uses": source.uses or [],
         "state": status.get("state", "offline" if not online else "idle"),
         "error": status.get("error", ""), "in_call": status.get("in_call", False),
-        "note": status.get("note", ""), "feeds": status.get("feeds") or {}, "rtl_tcp": status.get("rtl_tcp") or {},
+        "note": status.get("note", ""), "feeds": status.get("feeds") or {},
         "call_started": status.get("call_started"), "last_call_at": status.get("last_call_at"),
         "locked": bool(base and base.locked),
         "base_recorder_id": base.id if base else None,
@@ -287,10 +287,14 @@ def list_sources(request: Request, user: User = Depends(current_user), db=Depend
     views = []
     for source in sources:
         view = _source_view(ctx, db, source, winners, recorders)
+        online = view["node_online"]
+        status = ctx.status.get((source.node_id, source.serial), {}) if online else {}
         # Admins only: with the ID, someone else could feed aggregators as this receiver.
         if user.role == "admin":
             view["feeder_uuid"] = source.feeder_uuid
             view["rtl_tcp_port"] = source.rtl_tcp_port
+            # rtl_tcp has no authentication, so only admins may learn its host:port.
+            view["rtl_tcp"] = status.get("rtl_tcp") or {}
             view.update(lat=source.lat, lon=source.lon, alt_m=source.alt_m, quiet_offline=bool(source.quiet_offline))
         if "assign" not in effective_permissions(user):
             view["assigned_by"] = ""  # other people's email addresses
@@ -426,7 +430,8 @@ class TargetBody(BaseModel):
     # Keep only calls with this CTCSS tone or DCS code: off, detect (tag only), ctcss:179.9, dcs:023 or dcs:023N.
     tone_squelch: str = Field(default="off", max_length=12)
     level_calls: bool = False  # one gain per recorded call, to a common level
-    decode_tone_outs: bool = False  # find QC2 and long-tone pages, named from the Tone-outs table
+    decode_tone_outs: bool = False  # find QC2 and long-tone pages, named from a Tone table
+    tone_table_id: int | None = None  # which tone table names this target's pages; None is the default table
     clearcut_enabled: bool = False
     clearcut_system_ref: int | None = None  # an UploadSystem, as for Broadcastify
     clearcut_id: int | None = Field(default=None, ge=0, le=2**31 - 1)  # talkgroup
@@ -450,7 +455,7 @@ UPLOAD_FIELDS = (
 
 
 def _validate_target(body: TargetBody, db, target_id: int | None = None) -> None:
-    allowed = {"audio": pipelines.ANALOG | set(pipelines.DIGITAL), "adsb": {"adsb"}, "ais": {"ais"}, "acars": {"acars"},
+    allowed = {"audio": pipelines.ANALOG | set(pipelines.DIGITAL), "adsb": {"adsb", "uat"}, "ais": {"ais"}, "acars": {"acars"},
                "rtltcp": {"rtltcp"}, "tuner": {"tuner"}}
     if body.modulation not in allowed.get(body.kind, set()):
         raise HTTPException(422, f"Modulation {body.modulation} doesn't fit a {body.kind} target")
@@ -482,6 +487,12 @@ def _validate_target(body: TargetBody, db, target_id: int | None = None) -> None
         system = db.get(UploadSystem, getattr(body, ref))
         if system is None or system.kind != service:
             raise HTTPException(422, f"That {name} system doesn't exist")
+    if body.tone_table_id is not None:
+        if not body.decode_tone_outs:
+            raise HTTPException(422, "Only a target that decodes tone-outs can pick a tone table")
+        table = db.get(ToneTable, body.tone_table_id)
+        if table is None:
+            raise HTTPException(422, f"Tone table {body.tone_table_id} doesn't exist")
     if body.broadcastify_enabled:
         taken = db.scalar(select(Target).where(
             Target.broadcastify_enabled.is_(True), Target.broadcastify_system_ref == body.broadcastify_system_ref,
@@ -511,6 +522,8 @@ def _target_view(target: Target) -> dict:
     view["tone_squelch"] = target.tone_squelch or "off"
     view["level_calls"] = bool(target.level_calls)
     view["decode_tone_outs"] = bool(target.decode_tone_outs)
+    view["tone_table_id"] = target.tone_table_id
+    view["tone_table_name"] = target.tone_table.name if target.tone_table_id else None
     return view
 
 
@@ -521,7 +534,16 @@ def _target_values(body: TargetBody) -> dict:
     values["tone_squelch"] = pipelines.clean_tone_squelch(values["tone_squelch"], body.modulation) if body.kind == "audio" else None
     values["level_calls"] = body.level_calls and body.kind == "audio"
     values["decode_tone_outs"] = body.decode_tone_outs and body.kind == "audio" and body.modulation in pipelines.ANALOG
+    # A target that no longer decodes tone-outs goes back to the default table.
+    values["tone_table_id"] = body.tone_table_id if values["decode_tone_outs"] else None
     return values
+
+
+@router.get("/tone-tables")
+def list_tone_tables(user: User = Depends(current_user), db=Depends(get_db)):
+    """The named tone tables a target that decodes tone-outs can pick. Operators read this list."""
+    return [{"id": t.id, "name": t.name, "is_default": t.is_default}
+            for t in db.scalars(select(ToneTable).order_by(ToneTable.is_default.desc(), ToneTable.name))]
 
 
 @router.get("/upload-systems")

@@ -13,7 +13,8 @@ from sqlalchemy import select
 from sentrysdr.config import Config, ConfigError, validate
 from sentrysdr.context import Context
 from sentrysdr.models import AuditLog, UploadSystem, User, UserSession
-from sentrysdr.security import client_ip
+from sentrysdr import security
+from sentrysdr.security import RateLimiter, client_ip
 from sentrysdr.web import create_app
 
 from .conftest import ADMIN_EMAIL, HEADERS, PASSWORD, add_user, client_for, make_config
@@ -236,6 +237,36 @@ def test_login_locks_after_repeated_failures(app, admin):
     assert codes[:8] == [401] * 8 and codes[8] == 429
     good = {"email": ADMIN_EMAIL, "password": PASSWORD}
     assert client.post("/api/auth/login", json=good).status_code == 429
+
+
+def test_login_429_writes_no_audit_rows(ctx, app, admin):
+    client = client_for(app)
+    bad = {"email": ADMIN_EMAIL, "password": "wrong-wrong-wrong"}
+    for _ in range(8):
+        client.post("/api/auth/login", json=bad)
+    with ctx.db() as session:
+        assert session.query(AuditLog).filter_by(action="login.rate_limited").count() == 0
+        failed_before = session.query(AuditLog).filter_by(action="login.failed").count()
+    # Once blocked, retries must not touch the single-writer database at all.
+    for _ in range(5):
+        client.post("/api/auth/login", json=bad)
+    with ctx.db() as session:
+        assert session.query(AuditLog).filter_by(action="login.failed").count() == failed_before
+
+
+def test_rate_limiter_sweeps_expired_keys(monkeypatch):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(security.time, "monotonic", lambda: clock["now"])
+    limiter = RateLimiter()
+    limiter.hit("expired", 60.0)
+    clock["now"] += 7200.0
+    limiter.hit("fresh", 7200.0)
+    # A flood of unique keys is bounded: once the threshold is crossed, stale keys are dropped.
+    for i in range(limiter.SWEEP_THRESHOLD):
+        limiter.hit(f"flood{i}", 60.0)
+    assert "fresh" in limiter._hits
+    assert "expired" not in limiter._hits
+    assert f"flood{limiter.SWEEP_THRESHOLD - 1}" in limiter._hits
 
 
 def test_passwords_stored_as_argon2id(ctx, admin):

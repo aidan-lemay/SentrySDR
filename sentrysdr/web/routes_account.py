@@ -106,7 +106,8 @@ def login(body: LoginBody, request: Request, response: Response, db=Depends(get_
     email = body.email.strip().lower()
     account_key, ip_key = f"login:acct:{email}", f"login:ip:{ip}"
     if ctx.limiter.blocked(account_key, LOGIN_LIMIT_ACCOUNT, LOGIN_WINDOW) or ctx.limiter.blocked(ip_key, LOGIN_LIMIT_IP, LOGIN_WINDOW):
-        ctx.audit("login.rate_limited", email=email, ip=ip)
+        # No audit here: the blocked attempts each already logged login.failed, and writing
+        # one on every retry would let a looping script hammer the single-writer database.
         raise HTTPException(429, "Too many attempts. Try again later.")
 
     user = db.scalar(select(User).where(User.email == email))

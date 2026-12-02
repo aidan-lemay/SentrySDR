@@ -63,7 +63,7 @@ RESET_RESTART_GAP = 60.0  # at most one automatic restart a minute, so a stick t
 # Changing any of these restarts the tool: they are read when it starts. Volume and the tone filter are read live,
 # and names are only labels.
 RADIO_KEYS = ("kind", "frequency_hz", "modulation", "squelch", "gain_db", "ppm", "channels", "feeds", "feeder_uuid", "rtl_tcp_port",
-              "rate", "multi")
+              "rate", "multi", "uat_in")
 MULTI_STATUS_SECONDS = 1.0  # how often a multi-channel SDR's levels are published
 LOAD_SMOOTHING = 0.05  # each block's share of the processing load figure: a few seconds' average
 MULTI_READ_TIMEOUT = 5.0  # rtl_sdr sends a block every 50 ms or so; this long with nothing means it's stuck
@@ -340,9 +340,11 @@ class CallWriter:
         self.cfg, self.spec, self.serial, self.rate, self.sink = cfg, spec, serial, rate, sink
         # The call's CTCSS tone or DCS code, collected only when its target has tone squelch.
         rule = spec.get("tone_squelch")
-        # A tone or code to keep: the whole call is checked. Detect only: its first seconds name it.
+        # A tone or code to keep: the whole call is checked. Detect only: the first seconds
+        # usually name it, but a scratchy opening gets a longer listen before giving up.
         self.strict = bool(rule) and rule != "detect"
-        seconds = min(cfg.max_call_seconds + 5, subaudible.MAX_COLLECT_SECONDS) if self.strict else subaudible.COLLECT_SECONDS
+        seconds = (min(cfg.max_call_seconds + 5, subaudible.MAX_COLLECT_SECONDS) if self.strict
+                   else subaudible.DETECT_SECONDS)
         self.subaudio = subaudible.Collector(subaudio_rate, seconds) if rule else None
         # Pages in the call, only when its target decodes tone-outs.
         self.toneouts = toneouts.Detector(rate) if spec.get("tone_outs") else None
@@ -384,26 +386,38 @@ class CallWriter:
                 return
             trimmed = 0.0
             if self.strict:
+                # The call's whole length: the collector stops at MAX_COLLECT_SECONDS, but a span
+                # still on the air there must reach the recording's end, not the collected tail.
                 spans, tone = await asyncio.to_thread(subaudible.kept_spans, self.subaudio.samples, self.subaudio.rate,
-                                                      self.spec["tone_squelch"])
+                                                      self.spec["tone_squelch"], self.duration)
                 trimmed = await asyncio.to_thread(self._keep, spans)
                 if self.duration < self.cfg.min_call_seconds:
                     log.info("[%s] call on %s dropped: no %s in it", self.serial, self.spec.get("target_name"),
                              self.spec["tone_squelch"])
                     return
             else:
-                tone = self.subaudio.identify() if self.subaudio is not None else None
+                # 51 Goertzel passes over up to ten minutes of samples: like its siblings, off the loop.
+                tone = await asyncio.to_thread(self.subaudio.identify) if self.subaudio is not None else None
             mp3 = self.raw_path.with_suffix(".mp3")
             gain = 0.0
             if self.spec.get("level_calls"):
                 # The target's volume is already in the samples; adding it to the target keeps it as a trim.
-                gain = await asyncio.to_thread(pipelines.call_level_gain, self.raw_path.read_bytes(), self.rate,
-                                               self.spec.get("volume_db") or 0.0)
+                # Reading the recording in the thread too: a long call is tens of MB the loop must not block on.
+                gain = await asyncio.to_thread(
+                    lambda: pipelines.call_level_gain(self.raw_path.read_bytes(), self.rate,
+                                                      self.spec.get("volume_db") or 0.0))
             proc = await asyncio.create_subprocess_exec(
                 *pipelines.encode_args(self.cfg, str(self.raw_path), self.rate, str(mp3), gain),
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=self.cfg.tool_env(),
             )
-            _, err = await proc.communicate()
+            try:
+                _, err = await aio.wait_for(proc.communicate(), 60)
+            except asyncio.TimeoutError:
+                # A hung encode would hold stop(), and with it every retune and shutdown.
+                log.error("[%s] encoding timed out after 60 s: %s", self.serial, self.spec.get("target_name"))
+                await stop_process(proc)
+                mp3.unlink(missing_ok=True)
+                return
             if proc.returncode != 0:
                 log.error("[%s] encoding failed: %s", self.serial, err.decode(errors="replace")[:300])
                 mp3.unlink(missing_ok=True)
@@ -461,6 +475,9 @@ class Worker:
         self.load: float | None = None  # multi-channel: processing time over radio time, smoothed
         self._saving: set[asyncio.Task] = set()  # finished calls being encoded and stored
         self.note_at: float | None = None
+        # Serializes every stop→start pair, so apply, restart and a measurement resume can't
+        # create two concurrent _run tasks for one serial.
+        self._lifecycle = asyncio.Lock()
         self._reset_seen = asyncio.Event()
         self._last_reset_restart = -RESET_RESTART_GAP
 
@@ -502,24 +519,26 @@ class Worker:
             return
         if current is None and spec is None:
             return
-        await self.stop()
-        self.spec = spec
-        self.channel_status = {}
-        self.load = None
-        if spec is None:
-            self.feed_status, self.rtl_tcp = {}, {}  # nothing is running, so nothing is feeding or listening
-            self._publish("idle", "")
-        else:
-            self.task = asyncio.create_task(self._run(spec), name=f"sdr-{self.serial}")
+        async with self._lifecycle:
+            await self.stop()
+            self.spec = spec
+            self.channel_status = {}
+            self.load = None
+            if spec is None:
+                self.feed_status, self.rtl_tcp = {}, {}  # nothing is running, so nothing is feeding or listening
+                self._publish("idle", "")
+            else:
+                self.task = asyncio.create_task(self._run(spec), name=f"sdr-{self.serial}")
 
     async def restart(self) -> None:
         """Stop this SDR's tool and start it again, with a fresh retry delay. For a stuck stick."""
         if self.measuring:
             raise MeasureError("This SDR is being measured. Try again in a moment.")
-        await self.stop()
-        self._last_reset_restart = -RESET_RESTART_GAP
-        if self.spec is not None:
-            self.task = asyncio.create_task(self._run(self.spec), name=f"sdr-{self.serial}")
+        async with self._lifecycle:
+            await self.stop()
+            self._last_reset_restart = -RESET_RESTART_GAP
+            if self.spec is not None:
+                self.task = asyncio.create_task(self._run(self.spec), name=f"sdr-{self.serial}")
 
     async def stop(self) -> None:
         if self.task:
@@ -549,10 +568,11 @@ class Worker:
             yield index
         finally:
             self.measuring = False
-            if self.spec is not None:
-                self.task = asyncio.create_task(self._run(self.spec), name=f"sdr-{self.serial}")
-            else:
-                self._publish("idle", "")
+            async with self._lifecycle:
+                if self.spec is not None:
+                    self.task = asyncio.create_task(self._run(self.spec), name=f"sdr-{self.serial}")
+                else:
+                    self._publish("idle", "")
 
     async def measure(self, frequency_hz: int, modulation: str, gain_db: float | None, ppm: int) -> dict:
         """Read the noise level. A running multi-channel channel is read live; otherwise pause, read, resume."""
@@ -686,6 +706,10 @@ class Worker:
                 if time.monotonic() - self._last_reset_restart < RESET_RESTART_GAP:
                     log.warning("[%s] USB errors again on start; left running", self.serial)
                     self._set_note(f"USB errors on start twice in a row at {clock}. If it records nothing, check its USB connection.")
+                    # Still watching, so a further fault can stop it: arm a fresh watcher.
+                    self._reset_seen.clear()
+                    watcher = asyncio.create_task(self._reset_seen.wait())
+                    waiting.add(watcher)
                     continue  # still watching for it being unplugged
                 self._last_reset_restart = time.monotonic()
                 log.warning("[%s] USB errors on start; restarting it so it opens cleanly", self.serial)
@@ -701,7 +725,8 @@ class Worker:
 
     async def _run(self, spec: dict) -> None:
         delay = RESTART_MIN
-        pipeline = {"adsb": self._run_adsb, "ais": self._run_ais, "acars": self._run_acars,
+        pipeline = {"adsb": self._run_uat if spec["modulation"] == "uat" else self._run_adsb,
+                    "ais": self._run_ais, "acars": self._run_acars,
                     "rtltcp": self._run_rtltcp, "tuner": self._run_tuner, "multi": self._run_multi}.get(spec["kind"], self._run_audio)
         self._set_note("")  # a new assignment starts with a clean slate
         self.feed_status = {}
@@ -768,7 +793,7 @@ class Worker:
                 try:
                     tuner = await asyncio.create_subprocess_exec(
                         *pipelines.rtl_fm_args(cfg, index, spec),
-                        stdout=write_fd, stderr=asyncio.subprocess.PIPE,
+                        stdout=write_fd, stderr=asyncio.subprocess.PIPE, env=cfg.tool_env(),
                     )
                     procs.append(tuner)
                     tasks.append(asyncio.create_task(_log_stderr(self.serial, tuner.stderr, tail, self._on_reset)))
@@ -783,8 +808,9 @@ class Worker:
             else:
                 proc = await asyncio.create_subprocess_exec(
                     *pipelines.rtl_fm_args(cfg, index, spec),
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=cfg.tool_env(),
                 )
+
             procs.append(proc)
             tasks.append(asyncio.create_task(_log_stderr(self.serial, proc.stderr, tail, self._on_reset)))
             self._publish("listening", "")
@@ -867,7 +893,9 @@ class Worker:
         tail = ToolTail()
         proc = await asyncio.create_subprocess_exec(
             *pipelines.rtl_sdr_args(cfg, index, spec), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=self.cfg.tool_env(),
         )
+
         reader = asyncio.create_task(_log_stderr(self.serial, proc.stderr, tail, self._on_reset))
         self._publish("listening", "")
         viewer = MultiViewer()
@@ -1044,6 +1072,67 @@ class Worker:
         except Exception:
             log.exception("[%s] failed to save call %s", self.serial, writer.id)
 
+    async def _run_uat(self, index: int, spec: dict) -> str:
+        """978 UAT: dump978-fa demodulates the stick and serves raw UAT on a loopback port.
+
+        readsb is the only thing here that turns UAT into aircraft, so it always reads this
+        port: the node's 1090 readsb gets a uat_in connector (the assignment wiring decides),
+        and a 978 receiver alone on a machine runs a net-only readsb of its own instead.
+        """
+        port = spec["rtl_tcp_port"]
+        tail = ToolTail()
+        dump = await asyncio.create_subprocess_exec(
+            *pipelines.uat_args(self.cfg, self.serial, spec, port),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=self.cfg.tool_env(),
+        )
+        procs, tasks = [dump], [asyncio.create_task(_log_stderr(self.serial, dump.stderr, tail, self._on_reset))]
+        json_dir: str | None = None
+        try:
+            if spec.get("own_readsb"):
+                json_dir = tempfile.mkdtemp(prefix=f"uat-{self.serial}-", dir=self.sup.tmp_dir)
+                readsb = await asyncio.create_subprocess_exec(
+                    *pipelines.readsb_args(self.cfg, index, {**spec, "uat_in": port}, json_dir, net_only=True),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=self.cfg.tool_env(),
+                )
+                procs.append(readsb)
+                tasks.append(asyncio.create_task(_log_stderr(self.serial, readsb.stderr, tail, self._on_reset)))
+            self._publish("listening", "")
+            settings = spec.get("feeds") or {}
+            addresses = ({key: await asyncio.to_thread(feeds.resolve, feeds.aggregator_hosts(key))
+                          for key in settings.get("aggregators") or []} if json_dir else {})
+            path = Path(json_dir) / "aircraft.json" if json_dir else None
+            checks = 0
+            fed = None  # whether something (readsb) is reading the raw UAT port
+            while all(proc.returncode is None for proc in procs):
+                try:
+                    # Either tool stopping ends it: a demodulator nobody reads is nothing.
+                    await aio.wait_for(asyncio.gather(*(proc.wait() for proc in procs)), 2.0)
+                except asyncio.TimeoutError:
+                    pass
+                if path is not None:
+                    if (addresses or settings.get("beast_port")) and checks % FEED_CHECK_EVERY == 0:
+                        await self._check_feeds(procs[1].pid, addresses, settings.get("beast_port"))
+                    with contextlib.suppress(OSError, ValueError):
+                        data = json.loads(await asyncio.to_thread(path.read_text))
+                        self.sup.tracks("adsb", self.serial, {"aircraft": data.get("aircraft", [])})
+                else:
+                    # Merged into the node's 1090 receiver: its readsb connects to the port.
+                    connected = any(local[1] == port for local, _ in await asyncio.to_thread(feeds.established, dump.pid))
+                    if connected != fed:
+                        fed = connected
+                        self._set_note("" if connected else "nothing is reading this 978 data; is the 1090 receiver running?")
+                checks += 1
+            dead = next((proc for proc in procs if proc.returncode is not None), dump)
+            await _drained(*tasks)
+            return exit_message("dump978-fa" if dead is dump else "readsb", dead.returncode, tail)
+        finally:
+            for proc in procs:
+                await stop_process(proc)
+            for task in tasks:
+                task.cancel()
+            if json_dir:
+                shutil.rmtree(json_dir, ignore_errors=True)
+
     async def _run_adsb(self, index: int, spec: dict) -> str:
         json_dir = tempfile.mkdtemp(prefix=f"adsb-{self.serial}-", dir=self.sup.tmp_dir)
         tail = ToolTail()
@@ -1065,7 +1154,7 @@ class Worker:
                 except asyncio.TimeoutError:
                     pass
                 if (addresses or settings.get("beast_port")) and checks % FEED_CHECK_EVERY == 0:
-                    self._check_feeds(proc.pid, addresses, settings.get("beast_port"))
+                    await self._check_feeds(proc.pid, addresses, settings.get("beast_port"))
                 checks += 1
                 with contextlib.suppress(OSError, ValueError):
                     data = json.loads(await asyncio.to_thread(path.read_text))
@@ -1095,7 +1184,7 @@ class Worker:
                 except asyncio.TimeoutError:
                     pass
                 # rtl_tcp's own messages go to a buffered stdout, so count connections to its port instead.
-                connected = any(local[1] == port for local, _ in feeds.established(proc.pid))
+                connected = any(local[1] == port for local, _ in await asyncio.to_thread(feeds.established, proc.pid))
                 if connected != self.rtl_tcp.get("client"):
                     self.rtl_tcp = {**self.rtl_tcp, "client": connected}
                     if connected:
@@ -1114,9 +1203,10 @@ class Worker:
         except ImportError:
             return "the web tuner needs numpy: install it into SentrySDR's venv (README, \"Web tuner\")"
         # Where the last session left the stick, so a restart doesn't throw away someone's tuning.
+        # The rate always starts at the platform default: the owner can bump it for this session.
         saved = self.tuner_saved if self.tuner_saved.get("target_id") == spec["target_id"] else {}
         center = saved.get("center_hz", spec["frequency_hz"])
-        rate = saved.get("rate", tuner.DEFAULT_RATE)
+        rate = tuner.DEFAULT_RATE
         gain = saved.get("gain_db", spec.get("gain_db"))
         port = tuner_session.free_port()
         tail = ToolTail()
@@ -1177,9 +1267,9 @@ class Worker:
             await stop_process(proc)
             reader.cancel()
 
-    def _check_feeds(self, pid: int, addresses: dict[str, set[str]], beast_port: int | None) -> None:
+    async def _check_feeds(self, pid: int, addresses: dict[str, set[str]], beast_port: int | None) -> None:
         """Which aggregators readsb is connected to, and how many local programs read its Beast port."""
-        connections = feeds.established(pid)
+        connections = await asyncio.to_thread(feeds.established, pid)
         remotes = {remote[0] for local, remote in connections if local[1] != beast_port}
         status = {"aggregators": {key: bool(found & remotes) for key, found in addresses.items()}}
         if beast_port:

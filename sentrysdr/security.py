@@ -134,10 +134,21 @@ class RateLimiter:
                 del self._hits[key]
             return blocked
 
+    # Sweeping keeps unique-key floods (distinct emails, IPs) from growing the dict forever.
+    SWEEP_THRESHOLD = 256  # keys retained before a sweep runs, so hit() stays O(1) amortized
+    SWEEP_HORIZON = 3600.0  # a key with nothing newer than this is dropped
+
     def hit(self, key: str, window: float) -> None:
         with self._lock:
             now = time.monotonic()
             self._prune(key, window, now).append(now)
+            if len(self._hits) >= self.SWEEP_THRESHOLD:
+                self._sweep(now)
+
+    def _sweep(self, now: float) -> None:
+        stale = [key for key, hits in self._hits.items() if not hits or hits[-1] < now - self.SWEEP_HORIZON]
+        for key in stale:
+            del self._hits[key]
 
     def reset(self, key: str) -> None:
         with self._lock:

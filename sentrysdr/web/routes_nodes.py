@@ -245,7 +245,7 @@ async def receive_call(
                 size += len(chunk)
                 if size > MAX_CALL_BYTES:
                     raise HTTPException(413, "Call is too large")
-                handle.write(chunk)
+                await asyncio.to_thread(handle.write, chunk)  # 256 MB of writes mustn't stall the loop
         if not _looks_like_mp3(path):
             raise HTTPException(422, "Audio is not MP3")
         created = await asyncio.to_thread(ctx.store_call, clean, path, node.name)
@@ -260,20 +260,23 @@ class NodeLink:
         self._last_desired: str | None = None
         self.outbox: asyncio.Queue = asyncio.Queue(256)
 
-    def request_live(self, serial: str, on: bool) -> None:
-        self._queue({"t": "live", "serial": serial, "on": on})
+    def request_live(self, serial: str, on: bool) -> bool:
+        return self._queue({"t": "live", "serial": serial, "on": on})
 
-    def request_measure(self, request_id: str, serial: str, request: dict) -> None:
-        self._queue({"t": "measure", "id": request_id, "serial": serial, **request})
+    def request_measure(self, request_id: str, serial: str, request: dict) -> bool:
+        return self._queue({"t": "measure", "id": request_id, "serial": serial, **request})
 
-    def send(self, message: dict) -> None:
-        self._queue(message)
+    def send(self, message: dict) -> bool:
+        """Queue a message for the slave. False means it was dropped and never sent."""
+        return self._queue(message)
 
-    def _queue(self, message: dict) -> None:
+    def _queue(self, message: dict) -> bool:
         try:
             self.outbox.put_nowait(json.dumps(message))
         except asyncio.QueueFull:
             log.warning("node %s outbox full; dropping a message", self.node_id)
+            return False
+        return True
 
     async def send_desired(self, assignments: dict) -> None:
         payload = json.dumps(assignments, sort_keys=True)

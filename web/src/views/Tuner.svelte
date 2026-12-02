@@ -2,7 +2,7 @@
   // The web tuner. Without ?source= it lists the SDRs that are tuners now, inside the site.
   // With it, it's one tuner in the whole window, laid out like GQRX: the frequency across the top,
   // spectrum and waterfall on the left, and a tabbed panel of settings on the right.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api } from '../lib.js';
   import FreqReadout from '../FreqReadout.svelte';
   import TunerBookmarks from '../TunerBookmarks.svelte';
@@ -10,12 +10,21 @@
   let { route, user } = $props();
   const sourceId = $derived(Number(new URLSearchParams(route.split('?')[1] ?? '').get('source')) || null);
 
-  // Keep in step with sentrysdr/tuner.py: id, label, usual width, narrowest, widest.
+  // Keep in step with sentrysdr/tuner.py: id, label, usual width, narrowest, widest, and the
+  // width buttons offered (all inside the range, so the clamps in setBandwidth never bite).
   const MODES = [
-    ['nfm', 'NFM', 12500, 2500, 25000], ['am', 'AM', 10000, 2000, 20000], ['wfm', 'WFM mono', 180000, 50000, 220000],
-    ['wfm_stereo', 'WFM stereo', 180000, 120000, 220000], ['usb', 'USB', 2700, 500, 5000], ['lsb', 'LSB', 2700, 500, 5000],
-    ['cw', 'CW', 500, 100, 2000],
+    ['nfm', 'NFM', 12500, 2500, 25000, [6300, 12500, 25000]], ['am', 'AM', 10000, 2000, 20000, [5000, 8330, 10000, 20000]],
+    ['wfm', 'WFM broadcast', 180000, 50000, 220000, [100000, 180000, 220000]],
+    ['wfm_stereo', 'WFM stereo', 180000, 120000, 220000, [120000, 180000, 220000]],
+    ['usb', 'USB', 2700, 500, 5000, [1800, 2700, 3000]], ['lsb', 'LSB', 2700, 500, 5000, [1800, 2700, 3000]],
+    ['cw', 'CW', 500, 100, 2000, [200, 500, 1000]],
   ];
+
+  // Widths in kHz for the buttons and the mode labels; CW's are under 1 kHz.
+  function khzLabel(hz, unit = '') {
+    const text = String(Number((hz / 1000).toFixed(2)));  // trims trailing zeros: 6.3, 8.33, 0.5, 25
+    return `${text}${unit ? ` ${unit}` : ''}`;
+  }
   const RATES = [250000, 1024000, 1536000, 1800000, 2048000, 2400000];
   const STEPS = [10, 100, 1000, 5000, 6250, 10000, 12500, 25000, 100000];
   const DB_FLOOR = -130;
@@ -466,9 +475,11 @@
   $effect(() => {
     range.low; range.high;  // a contrast change repaints everything kept
     if (range.low >= range.high) return;
-    redrawWaterfall();
-    drawSpectrum();
-    remember();
+    untrack(() => {  // only range.low/high trigger this; the repaint itself reads lots of state
+      redrawWaterfall();
+      drawSpectrum();
+      remember();
+    });
   });
 
   $effect(() => {
@@ -597,7 +608,7 @@
   <p class="small">Tune around with an SDR from here, like GQRX: a waterfall, any frequency the stick reaches, and your own choice of mode. One person at a time owns a tuner and moves it; anyone else on it picks their own channel inside its span. An SDR becomes a tuner when it's assigned a Tuner target on the Sources page. A multi-channel SDR can be opened too while it records, view only: listen anywhere inside its span, but it can't be moved. Each opens in its own window.</p>
   {#if listError}<div class="err" role="alert">{listError}</div>{/if}
   <div class="box">
-    {#each tuners ?? [] as t (t.source_id)}
+    {#snippet tunerItem(t)}
       <div class="call">
         <div><strong>{t.name}</strong> <span class="small dim">on {t.node_name}</span></div>
         <div class="small">
@@ -606,9 +617,21 @@
         </div>
         <div class="buttons"><a class="button" href={`#/tuner?source=${t.source_id}`} target="_blank" rel="noopener">Open tuner</a></div>
       </div>
+    {/snippet}
+    {#each (tuners ?? []).filter((t) => !t.view_only) as t (t.source_id)}
+      {@render tunerItem(t)}
     {:else}
-      {#if tuners}<p class="pad dim">No SDR is a tuner right now. Add a target of type Tuner under Targets, then assign it to an SDR on the Sources page.</p>{/if}
+      {#if tuners && !tuners.length}<p class="pad dim">No SDR is a tuner right now. Add a target of type Tuner under Targets, then assign it to an SDR on the Sources page.</p>{/if}
     {/each}
+    {#if tuners?.some((t) => t.view_only)}
+      <!-- Starts closed every visit on purpose: the recording SDRs are the quiet ones. -->
+      <details class="tuner-viewonly">
+        <summary class="small">Recording SDRs (view only)</summary>
+        {#each tuners.filter((t) => t.view_only) as t (t.source_id)}
+          {@render tunerItem(t)}
+        {/each}
+      </details>
+    {/if}
   </div>
 {:else}
   <div class="tuner-app">
@@ -651,7 +674,7 @@
     <div class="tuner-body">
       <!-- svelte-ignore a11y_no_static_element_interactions: the readout, Go to and the panel do the same by keyboard -->
       <div class="tuner-plots" bind:this={plots} style:cursor={cursor} style:grid-template-rows={`${split}% 1fr`}
-        onpointerdown={onDown} onpointermove={onMove} onpointerup={onUp} onpointerleave={onLeave} onwheel={onWheel}>
+        onpointerdown={onDown} onpointermove={onMove} onpointerup={onUp} onpointercancel={onUp} onpointerleave={onLeave} onwheel={onWheel}>
         <canvas class="tuner-spectrum" bind:this={spectrumCanvas} aria-label="Spectrum"></canvas>
         <canvas class="tuner-waterfall" bind:this={waterfallCanvas} width="1024" height={HISTORY} aria-label="Waterfall"></canvas>
         {#if hover}
@@ -672,7 +695,7 @@
             <div class="tuner-grid">
               <label for="tuner-mode">Mode</label>
               <select id="tuner-mode" value={listen.mode} onchange={(event) => setMode(event.target.value)}>
-                {#each MODES as [id, label] (id)}<option value={id}>{label}</option>{/each}
+                {#each MODES as [id, label, usual] (id)}<option value={id}>{label} ({khzLabel(usual, usual < 1000 ? 'Hz' : 'kHz')})</option>{/each}
               </select>
               <label for="tuner-bw">Filter</label>
               <div class="tuner-row">
@@ -682,9 +705,10 @@
               </div>
               <span></span>
               <div class="tuner-row">
-                <button onclick={() => setBandwidth(modeInfo[2] / 2)}>Narrow</button>
-                <button onclick={() => setBandwidth(modeInfo[2])}>Normal</button>
-                <button onclick={() => setBandwidth(modeInfo[2] * 1.6)}>Wide</button>
+                {#each modeInfo[5] as widthHz (widthHz)}
+                  <button class:active={bandwidth === widthHz} onclick={() => setBandwidth(widthHz)}>{khzLabel(widthHz)}</button>
+                {/each}
+                <span class="small">kHz</span>
               </div>
               <label for="tuner-step">Step</label>
               <select id="tuner-step" bind:value={step} onchange={remember}>
@@ -794,3 +818,9 @@
     </div>
   </div>
 {/if}
+
+<style>
+  /* The width button you're on, like the tabs above. */
+  .tuner-pane :global(button.active) { background: var(--box); font-weight: bold; }
+  .tuner-viewonly > summary { cursor: pointer; }
+</style>

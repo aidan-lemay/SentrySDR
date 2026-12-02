@@ -73,6 +73,28 @@ def test_too_short_a_call_has_no_answer():
     assert found(tone(179.9, seconds=0.3)) is None
 
 
+
+def test_a_scratchy_opening_still_names_the_tone():
+    """Only the first three seconds used to be judged, so a squelch tail or a weak start
+    left the call unnamed forever, whatever came after. The detector keeps listening, as a
+    scanner's tone decoder does, and locks on when the tone is clean."""
+    audio = np.concatenate([voice(seconds=3.0), tone(110.9, seconds=27.0) + voice(seconds=27.0)])
+    collector = subaudible.Collector(seconds=subaudible.DETECT_SECONDS)
+    pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+    for start in range(0, len(pcm), 6400):
+        collector.feed(pcm[start:start + 6400])
+    assert collector.identify() == ("ctcss", "110.9")
+
+
+def test_a_long_stretch_of_plain_voice_still_names_nothing():
+    for _ in range(3):
+        audio = voice(seconds=subaudible.DETECT_SECONDS)
+        collector = subaudible.Collector(seconds=subaudible.DETECT_SECONDS)
+        pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+        for start in range(0, len(pcm), 6400):
+            collector.feed(pcm[start:start + 6400])
+        assert collector.identify() is None
+
 @pytest.mark.parametrize("code", ["023", "051", "205", "265", "664", "743", "754"])
 def test_each_dcs_code_is_found_under_voice(code):
     assert found(dcs(code) + voice()) == ("dcs", f"{code}N")
@@ -101,6 +123,24 @@ def test_every_code_has_one_word_and_the_table_knows_all_its_rotations():
 def test_rules(rule, heard, passes):
     assert subaudible.matches(rule, heard) is passes
 
+
+def test_detect_keeps_enough_of_the_call_to_survive_a_scratchy_opening(tmp_path):
+    """The wiring: a detect call keeps half a minute of the band, so a squelch tail in its
+    first seconds doesn't leave it unnamed. Strict keeps the whole call, as before."""
+    from sentrysdr import engine
+
+    async def sink(meta, path):
+        pass
+
+    cfg = make_config(tmp_path)
+    base = {"recorder_id": 1, "source_id": 1, "target_id": 1, "frequency_hz": 453_462_500, "modulation": "nfm"}
+    detect = engine.CallWriter(cfg, pipelines.sanitize_spec({**base, "tone_squelch": "detect"}),
+                              "SER1", 16_000, tmp_path, sink)
+    strict = engine.CallWriter(cfg, pipelines.sanitize_spec({**base, "tone_squelch": "ctcss:179.9"}),
+                               "SER1", 16_000, tmp_path, sink)
+    assert detect.subaudio.limit == pytest.approx(subaudible.DETECT_SECONDS * subaudible.RATE, abs=1)
+    assert strict.subaudio.limit == pytest.approx(
+        min(cfg.max_call_seconds + 5, subaudible.MAX_COLLECT_SECONDS) * subaudible.RATE, abs=1)
 
 @pytest.mark.parametrize("bad", ["ctcss:180.0", "dcs:999", "dcs:023X", "ctcss", "loud", 5])
 def test_bad_rules_are_refused(bad):
@@ -307,3 +347,37 @@ async def test_a_single_channel_sdr_records_only_the_toned_part(tmp_path):
     meta = calls[0][0]
     assert meta["tone"] == "179.9 Hz" and meta["duration"] == pytest.approx(2.0, abs=0.4)
     assert meta["started_at"] - started == pytest.approx(1.5, abs=0.6)  # its start moved to where the tone began
+
+
+# --- a toned call longer than the collector keeps -----------------------------------------
+# The collector stops at MAX_COLLECT_SECONDS, but calls split at max_call_seconds (30 min):
+# a span still on the air at that tail must reach the recording's end, not be cut off there.
+FAKE_FFMPEG = """\
+#!/usr/bin/env python3
+import shutil, sys
+args = sys.argv[1:]
+shutil.copyfile(args[args.index("-i") + 1], args[-1])
+"""
+
+
+async def test_a_toned_call_longer_than_the_collector_keeps_is_not_truncated(tmp_path):
+    from sentrysdr.engine import CallWriter
+    install_tool(tmp_path / "bin", "ffmpeg", FAKE_FFMPEG)
+    cfg = make_config(tmp_path, bin_dirs=[tmp_path / "bin"], max_call_seconds=1800)
+    saved = []
+
+    async def sink(meta, path):
+        saved.append((meta, path.read_bytes()))
+
+    seconds = subaudible.MAX_COLLECT_SECONDS + 20  # 620 s: twenty past the collected tail
+    writer = CallWriter(cfg, spec(tone_squelch="ctcss:179.9"), "SER1", FS, tmp_path, sink)
+    pcm = (np.clip(tone(179.9, seconds) + voice(seconds), -1, 1) * 32767).astype("<i2").tobytes()
+    for start in range(0, len(pcm), 6400):
+        chunk = pcm[start:start + 6400]
+        writer.subaudio.feed(chunk)
+        writer.write(chunk)
+    await writer.finish()
+    meta, data = saved[0]
+    assert meta["tone"] == "179.9 Hz"
+    assert meta["duration"] == pytest.approx(seconds, abs=1.0)
+    assert len(data) == pytest.approx(seconds * FS * 2, rel=0.01)

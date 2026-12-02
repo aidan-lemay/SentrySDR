@@ -51,7 +51,9 @@
   async function refresh() {
     try {
       [sources, targets, recorders] = await Promise.all([
-        api('sources'), api('targets'), api('recorders'), ...Object.keys(callsOpen).map((id) => loadRecent(id)),
+        api('sources'), api('targets'), api('recorders'),
+        // A failed call-list fetch shouldn't sink the whole refresh: try again on the next one.
+        ...Object.keys(callsOpen).map((id) => loadRecent(id).catch(() => {})),
       ]);
       for (const source of sources) {
         drafts[source.id] ??= { target: '', editing: false, channel: '' };
@@ -381,6 +383,9 @@
                 {#if can('listen_live') && source.active_target?.kind === 'audio'}
                   <button onclick={() => (listening = listening === source.id ? null : source.id)}>{listening === source.id ? 'Stop' : 'Listen'}</button>
                 {/if}
+                {#if (can('tuner') || can('listen_live')) && source.active_target?.kind === 'multi'}
+                  <a class="button" href={`#/tuner?source=${source.id}`} target="_blank" rel="noopener" title="See its span and listen anywhere in it, while it records. It can't be moved from there.">View in tuner</a>
+                {/if}
                 {#if can('listen_recordings') && records(source)}
                   <button onclick={() => toggleRecent(source)}>{recent[source.id] ? 'Hide calls' : 'Calls'}</button>
                 {/if}
@@ -389,9 +394,6 @@
                 {/if}
                 {#if can('maps') && source.active_target?.kind === 'acars'}
                   <a class="button" href="#/messages">Messages</a>
-                {/if}
-                {#if (can('tuner') || can('listen_live')) && source.active_target?.kind === 'multi'}
-                  <a class="button" href={`#/tuner?source=${source.id}`} target="_blank" rel="noopener" title="See its span and listen anywhere in it, while it records. It can't be moved from there.">View in tuner</a>
                 {/if}
                 {#if can('tuner') && source.active_target?.kind === 'tuner'}
                   <a class="button" href={`#/tuner?source=${source.id}`} target="_blank" rel="noopener">Open tuner</a>
