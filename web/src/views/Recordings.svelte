@@ -27,13 +27,13 @@
   const sourceFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('source_id'));
   const callFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('call'));  // from an alert email
   const toneFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('tone'));  // from a chip on a call
-  const toneOutFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('tone_out'));
+  const targetFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('target_id'));  // from a channel's name on a call
 
   // The filters last searched with. Polling uses these, not what's half typed in the form.
   const DEFAULTS = { search: '', start: '', end: '', protectedOnly: false, importantOnly: false, order: 'desc' };
   let applied = $state({ ...DEFAULTS });
   // Anything typed, ticked or linked that isn't the default view: Clear then shows.
-  const filtered = $derived(!!(sourceFilter || callFilter || toneFilter || toneOutFilter || search || start || end || protectedOnly || importantOnly || order !== 'desc'));
+  const filtered = $derived(!!(sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter || search || start || end || protectedOnly || importantOnly || order !== 'desc'));
   let generation = 0;
   let loadFailed = false;
 
@@ -41,6 +41,7 @@
     const params = new URLSearchParams({ limit: PAGE, offset });
     if (applied.search) params.set('search', applied.search);
     if (sourceFilter) params.set('source_id', sourceFilter);
+    if (targetFilter) params.set('target_id', targetFilter);
     if (callFilter) params.set('call', callFilter);
     if (toneFilter) params.set('tone', toneFilter);
     if (toneOutFilter) params.set('tone_out', toneOutFilter);
@@ -73,6 +74,7 @@
     callFilter;
     toneFilter;
     toneOutFilter;
+    targetFilter;
     untrack(() => {
       offset = 0;
       load();
@@ -90,7 +92,7 @@
     ({ search, start, end, protectedOnly, importantOnly, order } = DEFAULTS);
     applied = { ...DEFAULTS };
     offset = 0;
-    if (sourceFilter || callFilter || toneFilter || toneOutFilter) location.hash = '#/recordings';  // the route change reloads
+    if (sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter) location.hash = '#/recordings';  // the route change reloads
     else load();
   }
 
@@ -187,7 +189,7 @@
 
 <h1>Recordings</h1>
 <p class="small">
-  {total} call{total === 1 ? '' : 's'}{#if callFilter}, the one from your alert email. <a href="#/recordings">Show all</a>{:else if toneFilter}, with tone <span class="mono">{toneFilter}</span>. <a href="#/recordings">Show all</a>{:else if toneOutFilter}, with a matching tone-out. <a href="#/recordings">Show all</a>{:else if sourceFilter}, from one source. <a href="#/recordings">Show all</a>{/if}
+  {total} call{total === 1 ? '' : 's'}{#if callFilter}, the one from your alert email. <a href="#/recordings">Show all</a>{:else if toneFilter}, with tone <span class="mono">{toneFilter}</span>. <a href="#/recordings">Show all</a>{:else if toneOutFilter}, with a matching tone-out. <a href="#/recordings">Show all</a>{:else if targetFilter}, on one channel. <a href="#/recordings">Show all</a>{:else if sourceFilter}, from one source. <a href="#/recordings">Show all</a>{/if}
   {#if user.clearcut_page_url}{' | '}<a href={user.clearcut_page_url} target="_blank" rel="noopener noreferrer">Open ClearCut</a>{/if}
 </p>
 
@@ -225,7 +227,7 @@
 <div class="box">
   {#each items as call (call.id)}
     <div class="call" class:important={call.important || call.matches.length}>
-      <div><strong>{call.target_name || 'Unknown target'}</strong> <span class="mono small nowrap">{formatMHz(call.frequency_hz)}</span></div>
+      <div>{#if call.target_id}<a class="filter-link" href={`#/recordings?target_id=${call.target_id}`}><strong>{call.target_name || 'Unknown target'}</strong></a>{:else}<strong>{call.target_name || 'Unknown target'}</strong>{/if} <span class="mono small nowrap">{formatMHz(call.frequency_hz)}</span></div>
       <div class="small">{formatTime(call.started_at)}, {formatDuration(call.duration)}, {formatSize(call.size_bytes)}</div>
       <div class="small dim">
         {call.source_name} on {call.node_name}{#if call.tone || call.tone_outs?.length} · {/if}
@@ -277,4 +279,5 @@
 
 <style>
   .tone-chip { min-height: 0; margin-left: .3rem; padding: 0 .35rem; border: 1px solid var(--rule); border-radius: 1em; text-decoration: none; }
+  .filter-link { color: inherit; text-decoration: underline; }  /* a channel's name: filters to its calls */
 </style>

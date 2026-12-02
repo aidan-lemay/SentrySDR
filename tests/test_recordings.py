@@ -24,12 +24,12 @@ def store_call(ctx, tmp_path, tone=None, pages=None):
     return meta["id"]
 
 
-def add_recording(ctx, tone=None, tone_outs=None):
+def add_recording(ctx, tone=None, tone_outs=None, target_id=None):
     """A bare Recording row, for ids the table doesn't have to produce."""
     with ctx.db() as session:
         started = time.time()
         recording = Recording(id=str(uuid.uuid4()), node_name="node", serial="SER1", source_name="S",
-                              target_name="Dispatch", recorder_name="r", frequency_hz=453_750_000,
+                              target_id=target_id, target_name="Dispatch", recorder_name="r", frequency_hz=453_750_000,
                               modulation="nfm", started_at=started, ended_at=started + 6, duration=6.0,
                               rel_path="2026/01/x.mp3", size_bytes=100, tone=tone, tone_outs=tone_outs)
         session.add(recording)
@@ -79,3 +79,12 @@ def test_tone_composes_with_limit(admin, ctx, tmp_path):
 
 def test_bad_tone_out_is_rejected(admin):
     assert admin.get("/api/recordings", params={"tone_out": "abc"}).status_code == 422
+
+
+def test_filter_by_target_id(admin, ctx):
+    # The channel's name on a call links here.
+    add_recording(ctx, target_id=11)
+    mine = add_recording(ctx, target_id=12)
+    add_recording(ctx)
+    items = admin.get("/api/recordings", params={"target_id": 12}).json()
+    assert items["total"] == 1 and [r["id"] for r in items["items"]] == [mine]
