@@ -27,6 +27,7 @@
   const sourceFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('source_id'));
   const callFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('call'));  // from an alert email
   const toneFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('tone'));  // from a chip on a call
+  const toneOutFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('tone_out'));  // from a named tone-out chip
   const targetFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('target_id'));  // from a channel's name on a call
 
   // The filters last searched with. Polling uses these, not what's half typed in the form.
