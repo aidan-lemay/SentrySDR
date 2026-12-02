@@ -90,7 +90,7 @@
     ({ search, start, end, protectedOnly, importantOnly, order } = DEFAULTS);
     applied = { ...DEFAULTS };
     offset = 0;
-    if (sourceFilter || callFilter) location.hash = '#/recordings';  // the route change reloads
+    if (sourceFilter || callFilter || toneFilter || toneOutFilter) location.hash = '#/recordings';  // the route change reloads
     else load();
   }
 

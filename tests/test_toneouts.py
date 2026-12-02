@@ -98,6 +98,40 @@ def test_pages_from_a_slave_are_checked():
     assert toneouts.clean_pages("junk") == []
 
 
+# --- the page's third tone: the clear that resets the receivers --------------------------------
+def test_a_page_followed_by_its_clear_tone():
+    """Some systems end the page with a fixed 1000 Hz reset; it belongs to the page it closed."""
+    call = np.concatenate([voice(0.5), tone(853.5, 1.0), tone(1421.7, 3.0), tone(1000.0, 1.0), voice(1.0)])
+    pages = heard(call)
+    assert len(pages) == 1
+    assert pages[0]["a"] == pytest.approx(853.5, rel=0.02) and pages[0]["b"] == pytest.approx(1421.7, rel=0.02)
+    assert pages[0]["clear"] is True
+
+
+def test_the_clear_cannot_be_mistaken_for_the_next_pages_a():
+    """Without recognising the clear, it could pair with a later long tone as a phantom page."""
+    call = np.concatenate([tone(853.5, 1.0), tone(1421.7, 3.0), tone(1000.0, 1.0), tone(647.5, 5.0)])
+    pages = heard(call)
+    assert len(pages) == 2
+    assert pages[0]["clear"] is True and pages[0]["b"] == pytest.approx(1421.7, rel=0.02)
+    assert pages[1]["b"] is None and pages[1]["a"] == pytest.approx(647.5, rel=0.02)
+    assert "clear" not in pages[1]
+
+
+def test_a_long_tone_page_can_be_cleared_too():
+    call = np.concatenate([tone(647.5, 5.0), tone(1000.0, 1.0), voice(1.0)])
+    pages = heard(call)
+    assert len(pages) == 1 and pages[0]["b"] is None and pages[0]["clear"] is True
+
+
+def test_the_clear_flag_survives_a_slaves_report():
+    cleaned = toneouts.clean_pages([{"a": 853.5, "b": 1421.7, "at": 1.0, "clear": True},
+                                   {"a": 647.5, "b": None, "at": 2.0, "clear": "junk"}])
+    assert cleaned[0]["clear"] is True and "clear" not in cleaned[1]
+    assert toneouts.describe({"a": 853.5, "b": 1421.7, "clear": True, "name": "County Fire"}) == \
+        "County Fire (853.5 / 1421.7 Hz, then clear)"
+
+
 # --- the table ----------------------------------------------------------------------
 def test_admins_keep_the_table(admin, operator):
     made = admin.post("/api/admin/tone-outs", json={"name": "Station 5", "a_hz": 1006.9, "b_hz": 1530.0})
