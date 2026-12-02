@@ -543,7 +543,7 @@ A target's **Even out each call's level** brings every recorded call to the same
 
 ### Tone-outs
 
-A target set to **Decode tone-outs** finds fire and EMS pages in its calls: two-tone sequential pages (Motorola Quick Call II and the like, an A tone for about a second then a B tone for about three) and single long tones. Each one is named from the target's tone table, tagged on the recording, and emailed to anyone who follows it.
+A target set to **Decode tone-outs** finds fire and EMS pages in its calls: two-tone sequential pages (Motorola Quick Call II and the like, an A tone for about a second then a B tone for about three) and single long tones. A page followed by its reset tone — a 1000 Hz clear, as many systems send — is kept with the page and shown on its chip, and never mistaken for the start of another. Each one is named from the target's tone table, tagged on the recording, and emailed to anyone who follows it.
 
 - **Admin > Tone-outs:** tone-outs live in named tables, each holding the agencies and tone pairs for one place or set of channels. A target that decodes tone-outs picks its table on the Targets page, and its heard pages are named from that table. Existing setups start with everything in a **Default** table, which can't be renamed or deleted. Each entry has a name, A tone and B tone (none for a long tone). Paste a CSV to add many: name, A, B, notes. A heard tone matches a listed one within 1.5%, as most decoders do. A page that matches nothing is still tagged, as an unknown tone-out with its tones, so you can add it.
 - **Alert settings > Tone-outs to email about:** follow particular tone-outs, or any. These emails go as soon as the call is saved, without waiting for your gap between emails, as emergencies do.
