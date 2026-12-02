@@ -217,6 +217,11 @@ def clean_meta(raw: dict, node: Node, db) -> dict:
     # An enrolled node is trusted to name a target; a revoked key can't reach here.
     if meta["target_id"] is not None and db.get(Target, meta["target_id"]) is None:
         meta["target_id"] = None
+    if node.is_peer:
+        # A peer's target ids mean something only on the peer, and must never name one of
+        # ours by accident. Identity is rewritten in store_call from our adoption, or
+        # nothing of ours runs on the call.
+        meta["target_id"] = None
     return meta
 
 
@@ -233,6 +238,8 @@ async def receive_call(
 ):
     ctx = ctx_of(request)
     node = _authenticate(ctx, db, authorization)
+    if node.is_peer and not (node.grants or {}).get("calls"):
+        raise HTTPException(403, "Calls aren't granted to this peer")
     try:
         clean = clean_meta(json.loads(meta), node, db)
     except ValueError as exc:
@@ -257,6 +264,9 @@ class NodeLink:
 
     def __init__(self, ctx: Context, node_id: int, websocket: WebSocket):
         self.ctx, self.node_id, self.ws = ctx, node_id, websocket
+        # Peers share their sockets through the same outbox (live demands, revoke), but
+        # nothing desired is ever queued at them; context.apply_assignments skips is_peer.
+        self.is_peer = False
         self._last_desired: str | None = None
         self.outbox: asyncio.Queue = asyncio.Queue(256)
 
@@ -433,6 +443,39 @@ def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message
             ctx.update_tracks(track_kind, node_id, serial, message["data"])
 
 
+PEER_GRANTS = ("tracks", "listen", "calls")
+
+
+def clean_peer_grants(raw) -> dict:
+    """A peer's link-level grants: which of its feeds this server may take."""
+    raw = raw if isinstance(raw, dict) else {}
+    return {grant: bool(raw.get(grant)) for grant in PEER_GRANTS}
+
+
+def clean_peer_manifest(raw) -> list[dict]:
+    """The sources a peer shares, as its hello carried them."""
+    if not isinstance(raw, list):
+        return []
+    clean = []
+    for item in raw[:64]:
+        if not isinstance(item, dict):
+            continue
+        serial = str(item.get("serial") or "")
+        if not SERIAL_RE.match(serial):
+            continue
+        try:
+            frequency_hz = int(item.get("frequency_hz") or 0)
+        except (TypeError, ValueError):
+            frequency_hz = 0
+        clean.append({
+            "serial": serial, "name": str(item.get("name") or serial)[:120],
+            "kind": str(item.get("kind") or "audio")[:12],
+            "modulation": str(item.get("modulation") or "")[:12],
+            "frequency_hz": frequency_hz, "multichannel": bool(item.get("multichannel")),
+        })
+    return clean
+
+
 @router.websocket("/agent/ws")
 async def agent_socket(websocket: WebSocket):
     ctx: Context = websocket.app.state.ctx
@@ -442,7 +485,11 @@ async def agent_socket(websocket: WebSocket):
         except HTTPException:
             await websocket.close(code=4401)
             return
-        node_id, node_name = node.id, node.name
+        is_peer, node_id = node.is_peer, node.id
+    if is_peer:
+        await _peer_socket(ctx, node_id, websocket)
+        return
+    node_name = node.name
 
     await websocket.accept()
     ip = security.client_ip(ctx.cfg, websocket.client.host if websocket.client else None, websocket.headers)
@@ -502,6 +549,92 @@ async def agent_socket(websocket: WebSocket):
         if ctx.node_links.get(node_id) is link:
             del ctx.node_links[node_id]
             ctx.tuners.node_gone(node_id)
+            for serial in allowed:
+                ctx.status.pop((node_id, serial), None)
+            ctx.audit("node.disconnected", ip=ip, target=node_name)
+
+
+async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
+    """The receiver's end of a peer's link, over the same socket slaves dial into.
+
+    A peer sends a manifest instead of serials, and its status, tracks, live PCM and
+    calls are honored only where the hello's grants allow. Nothing is ever pushed back
+    at it; B ignores anything like that if one arrives anyway.
+    """
+    await websocket.accept()
+    ip = security.client_ip(ctx.cfg, websocket.client.host if websocket.client else None, websocket.headers)
+    link = NodeLink(ctx, node_id, websocket)
+    link.is_peer = True
+    allowed: list[str] = []
+    grants: dict = {}
+    writer = None
+    node_name = ""
+    try:
+        hello = json.loads(await aio.wait_for(websocket.receive_text(), 15))
+        manifest = clean_peer_manifest(hello.get("sources"))
+        if not manifest:
+            raise ValueError("empty manifest")
+        allowed = [item["serial"] for item in manifest]
+        grants = clean_peer_grants(hello.get("grants"))
+        node_name = str(hello.get("name") or "")[:120]
+        version = _short_text(hello.get("version"), 32, r"[0-9A-Za-z.+-]+")
+        build = _short_text(hello.get("build"), 16, r"[0-9a-f]+")
+        await asyncio.to_thread(ctx.accept_peer, node_id, node_name, version, build, manifest, grants)
+        previous = ctx.node_links.get(node_id)
+        if previous is not None:
+            await previous.ws.close(code=4409)
+        ctx.node_links[node_id] = link
+        writer = asyncio.create_task(link.writer())
+        link.send({"t": "hello", "accepted": True})
+        if version != __version__ or build != BUILD_ID:
+            # A warning, never a refusal: feeds still work.
+            link.send({"t": "warning", "text": f"{node_name or 'peer'} runs version {version or 'unknown'} "
+                                               f"({build or 'unknown build'}) while this server runs {__version__} ({BUILD_ID}). "
+                                               "Upgrade it so feeds keep working."})
+        ctx.audit("node.connected", ip=ip, target=node_name)
+        ctx.kick()
+        # A listener may already be waiting (for example, after a reconnect).
+        for key in ctx.live.active_keys():
+            owner, _, serial = key.partition(":")
+            if owner == str(node_id):
+                link.request_live(serial, True)
+        last_seen_written = time.monotonic()
+        refused = {"tracks": False, "live": False}
+        while True:
+            packet = await websocket.receive()
+            if packet["type"] == "websocket.disconnect":
+                break
+            if packet.get("bytes") is not None:
+                decoded = decode_live_frame(packet["bytes"])
+                if decoded and live_serial(decoded[0]) in allowed:
+                    if grants["listen"]:
+                        ctx.live.feed(ctx.live_key(node_id, decoded[0]), decoded[2], decoded[1])
+                    elif not refused["live"]:
+                        refused["live"] = True
+                        link.send({"t": "error", "text": "live audio isn't granted to this peer link"})
+            elif packet.get("text"):
+                try:
+                    message = json.loads(packet["text"])
+                    kind = message.get("t")
+                    if kind == "status" or (kind == "tracks" and grants["tracks"]):
+                        handle_agent_message(ctx, node_id, allowed, message)
+                    elif kind == "tracks" and not refused["tracks"]:
+                        refused["tracks"] = True
+                        link.send({"t": "error", "text": "tracks aren't granted to this peer link"})
+                except ValueError:
+                    pass
+            if time.monotonic() - last_seen_written > 15:
+                last_seen_written = time.monotonic()
+                with ctx.db() as db:
+                    db.get(Node, node_id).last_seen_at = time.time()
+                    db.commit()
+    except (WebSocketDisconnect, asyncio.TimeoutError, ValueError, AttributeError):
+        pass
+    finally:
+        if writer:
+            writer.cancel()
+        if ctx.node_links.get(node_id) is link:
+            del ctx.node_links[node_id]
             for serial in allowed:
                 ctx.status.pop((node_id, serial), None)
             ctx.audit("node.disconnected", ip=ip, target=node_name)

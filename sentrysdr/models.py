@@ -105,6 +105,11 @@ class Node(Base):
     quiet_offline: Mapped[bool | None] = mapped_column(nullable=True)  # known to be offline at times: no warning
     # A revoked node an admin removed from the list. The row stays: its SDR entries refer to it.
     hidden: Mapped[bool | None] = mapped_column(nullable=True)
+    # A master-to-master peer (phase 1, feed-only): it shares its sources with us; we never
+    # push desired state, restarts, measures or tuner commands back at it.
+    is_peer: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
+    # The link-level grants the peer sent in its hello: {"tracks", "listen", "calls"} -> bool.
+    grants: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class Source(Base):
@@ -138,7 +143,33 @@ class Source(Base):
     # Multi-channel: several voice targets at once, each a base recorder. Otherwise one target, through rtl_fm.
     multichannel: Mapped[bool | None] = mapped_column(nullable=True)
     max_channels: Mapped[int | None] = mapped_column(nullable=True)  # None: pipelines.MULTI_DEFAULT_CHANNELS
+    # On a peer's shared source: what the manifest said, {"kind", "modulation", "frequency_hz"}.
+    peer_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     __table_args__ = (Index("uq_source_node_serial", "node_id", "serial", unique=True),)
+
+
+class PeerLink(Base):
+    """One master-to-master peer link. Both ends are SentrySDR masters; one codebase
+    serves both roles, so the row means different things on each side of the link.
+
+    On the receiver (A, whose admin route made it): node_id is the peer's Node row and
+    key_hash the shown-once key's hash. On the sharer (B, which dials out): url and key
+    say where to dial and with what, shares its own serials, grants what it sends.
+    enabled False means revoked on A, switched off on B. Grants: {"tracks","listen","calls"}.
+    """
+    __tablename__ = "peer_links"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    node_id: Mapped[int | None] = mapped_column(nullable=True)  # A: the Node row this link fronts
+    url: Mapped[str | None] = mapped_column(String(500), nullable=True)  # B: A's address
+    key: Mapped[str | None] = mapped_column(String(64), nullable=True)  # B: the raw key, like the slave keeps its node key
+    key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)  # A: hash of the key
+    shares: Mapped[list | None] = mapped_column(JSON, nullable=True)  # B: the serials shared with A
+    grants: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    last_error: Mapped[str] = mapped_column(String(500), default="")
+    last_seen: Mapped[float | None] = mapped_column(nullable=True)
+    created_at: Mapped[float] = mapped_column(default=now)
 
 
 ANTENNA_UNITS = ("in", "ft", "cm", "m")

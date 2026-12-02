@@ -89,3 +89,47 @@ def test_upgrade_delivers_every_declared_index(tmp_path):
             assert any(name == index.name and columns == tuple(sorted(c.name for c in index.columns)) for name, columns in live), \
                 f"{table.name}: missing declared index {index.name}"
     engine.dispose()
+
+def make_pre_peer_database(db_path: Path) -> None:
+    """Tables as a server before peers existed: no peer columns on nodes, no peer_links."""
+    old_meta = MetaData()
+    for table in Base.metadata.sorted_tables:
+        copy = table.to_metadata(old_meta)
+        if table.name == "nodes":
+            for name in ("is_peer", "grants"):
+                copy._columns.remove(copy.columns[name])
+    engine = create_engine(f"sqlite:///{db_path}")
+    old_meta.create_all(engine, tables=[t for t in old_meta.sorted_tables if t.name != "peer_links"])
+    engine.dispose()
+
+
+def test_upgrade_adds_peer_columns_and_table(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    make_pre_peer_database(db_path)
+    engine = create_engine(f"sqlite:///{db_path}")
+    inspector = inspect(engine)
+    assert "peer_links" not in inspector.get_table_names()
+    assert {"is_peer", "grants"} - {c["name"] for c in inspector.get_columns("nodes")}
+    engine.dispose()
+
+    from sentrysdr.models import PeerLink, make_session_factory
+    make_session_factory(db_path)
+    engine = create_engine(f"sqlite:///{db_path}")
+    inspector = inspect(engine)
+    assert "peer_links" in inspector.get_table_names()
+    nodes = [c["name"] for c in inspector.get_columns("nodes")]
+    assert {"is_peer", "grants"} <= set(nodes)
+    engine.dispose()
+
+    # A second run is a no-op: no column added twice, and what's stored survives it.
+    factory = make_session_factory(db_path)
+    with factory() as session:
+        session.add(PeerLink(name="friend"))
+        session.commit()
+    make_session_factory(db_path)
+    engine = create_engine(f"sqlite:///{db_path}")
+    inspector = inspect(engine)
+    assert [c["name"] for c in inspector.get_columns("nodes")] == nodes
+    engine.dispose()
+    with factory() as session:
+        assert len(session.scalars(select(PeerLink)).all()) == 1

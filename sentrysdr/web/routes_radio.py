@@ -195,7 +195,8 @@ def _source_view(ctx: Context, db, source: Source, winners: dict, recorders: lis
     antenna = db.get(Antenna, source.antenna_id) if source.antenna_id else None
     return {
         "id": source.id, "node_id": source.node_id, "node_name": node.name if node else "",
-        "node_online": online, "serial": source.serial, "name": source.name,
+        "node_online": online, "is_peer": bool(node.is_peer) if node else False,
+        "serial": source.serial, "name": source.name,
         "description": source.description, "antenna_id": antenna.id if antenna else None,
         "antenna_name": antenna.name if antenna else "", "antenna_ranges": rated_ranges(antenna.ranges) if antenna else [],
         "gain_db": source.gain_db, "ppm": source.ppm,
