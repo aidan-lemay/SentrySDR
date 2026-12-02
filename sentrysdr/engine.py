@@ -340,9 +340,11 @@ class CallWriter:
         self.cfg, self.spec, self.serial, self.rate, self.sink = cfg, spec, serial, rate, sink
         # The call's CTCSS tone or DCS code, collected only when its target has tone squelch.
         rule = spec.get("tone_squelch")
-        # A tone or code to keep: the whole call is checked. Detect only: its first seconds name it.
+        # A tone or code to keep: the whole call is checked. Detect only: the first seconds
+        # usually name it, but a scratchy opening gets a longer listen before giving up.
         self.strict = bool(rule) and rule != "detect"
-        seconds = min(cfg.max_call_seconds + 5, subaudible.MAX_COLLECT_SECONDS) if self.strict else subaudible.COLLECT_SECONDS
+        seconds = (min(cfg.max_call_seconds + 5, subaudible.MAX_COLLECT_SECONDS) if self.strict
+                   else subaudible.DETECT_SECONDS)
         self.subaudio = subaudible.Collector(subaudio_rate, seconds) if rule else None
         # Pages in the call, only when its target decodes tone-outs.
         self.toneouts = toneouts.Detector(rate) if spec.get("tone_outs") else None
