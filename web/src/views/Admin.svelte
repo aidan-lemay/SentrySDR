@@ -530,7 +530,7 @@
     event.preventDefault();
     const body = { name: toneOutForm.name.trim(), a_hz: Number(toneOutForm.a_hz), b_hz: toneOutForm.b_hz === '' ? null : Number(toneOutForm.b_hz), notes: toneOutForm.notes.trim() };
     const path = toneOutForm.id ? `admin/tone-outs/${toneOutForm.id}` : 'admin/tone-outs';
-    if (!toneOutForm.id) body.table_id = Number(toneTableId);
+    body.table_id = Number(toneOutForm.table_id ?? toneTableId);  // on an edit, changing this moves the row
     if (await run(() => api(path, { method: toneOutForm.id ? 'PUT' : 'POST', body }), 'Tone-out saved.')) {
       toneOutForm = blankToneOut();
       await loaders.toneouts();
@@ -542,9 +542,29 @@
   }
   async function importToneOuts(event) {
     event.preventDefault();
-    const reply = await run(() => api('admin/tone-outs/import', { method: 'POST', body: { text: toneOutCsv } }),
+    const reply = await run(() => api('admin/tone-outs/import', { method: 'POST', body: { text: toneOutCsv, table_id: Number(toneTableId) } }),
       (r) => `Added ${r.added}${r.skipped ? `, skipped ${r.skipped} already listed` : ''}.${r.problems.length ? ' ' + r.problems.join(' ') : ''}`);
     if (reply) { toneOutCsv = ''; await loaders.toneouts(); }
+  }
+
+  async function exportToneOuts() {
+    // The selected table's rows, in the CSV shape the import reads back.
+    error = '';
+    try {
+      const response = await fetch(`api/admin/tone-outs/export?table_id=${toneTableId}`, { credentials: 'same-origin' });
+      if (!response.ok) {
+        error = (await response.json().catch(() => ({}))).detail ?? `Export failed (${response.status})`;
+        return;
+      }
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = `${(toneTable?.name ?? 'tone-outs').replace(/[^\w-]+/g, '-').toLowerCase()}-tones.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    } catch {
+      error = "Can't reach the server. Check your connection.";
+      scrollTo(0, 0);
+    }
   }
 
   // --- upload systems: Broadcastify, ClearCut and RDIO
@@ -1234,7 +1254,14 @@
   <form onsubmit={saveToneOut}>
     <fieldset>
       <legend>{toneOutForm.id ? 'Edit tone-out' : `Add a tone-out to ${toneTable?.name ?? 'the default table'}`}</legend>
-      <label class="field"><span>Name</span><input bind:value={toneOutForm.name} maxlength="120" required placeholder="Station 5" /></label>
+      {#if toneOutForm.id}
+        <label class="field"><span>Table</span>
+          <select bind:value={toneOutForm.table_id}>
+            {#each toneTables as table (table.id)}<option value={table.id}>{table.name}{table.is_default ? ' (default)' : ''}</option>{/each}
+          </select>
+          <span class="hint">Changing this moves the tone-out to that table.</span>
+        </label>
+      {/if}
       <label class="field"><span>A tone (Hz)</span><input class="mono" type="number" inputmode="decimal" step="0.1" min="250" max="3200" bind:value={toneOutForm.a_hz} required /></label>
       <label class="field"><span>B tone (Hz)</span><input class="mono" type="number" inputmode="decimal" step="0.1" min="250" max="3200" bind:value={toneOutForm.b_hz} /><span class="hint">Empty for a single long tone.</span></label>
       <label class="field"><span>Notes</span><input bind:value={toneOutForm.notes} maxlength="300" /></label>
@@ -1246,9 +1273,10 @@
   <form onsubmit={importToneOuts}>
     <fieldset>
       <legend>Import</legend>
-      <p class="small">CSV: name, A tone, B tone, notes. Duplicates are skipped.</p>
+      <p class="small">CSV: name, A tone, B tone, notes. Duplicates are skipped. Rows land in <strong>{toneTable?.name ?? 'the default table'}</strong>, the selected table above.</p>
       <textarea class="mono" rows="6" bind:value={toneOutCsv} placeholder="Station 5,1006.9,1530.0,Engine 5 and Rescue 5"></textarea>
-      <div class="buttons form-buttons"><button class="main" disabled={!toneOutCsv.trim()}>Import</button></div>
+      <div class="buttons form-buttons"><button class="main" disabled={!toneOutCsv.trim()}>Import</button>
+        <button type="button" onclick={exportToneOuts}>Export {toneTable?.name ?? 'table'}</button></div>
     </fieldset>
   </form>
 {/if}
