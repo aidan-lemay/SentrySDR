@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, or_, select, update
 
@@ -360,6 +360,7 @@ def delete_tone_out(row_id: int, request: Request, admin: User = Depends(admin_u
 
 
 class ToneOutImport(BaseModel):
+    table_id: int | None = None  # which named table the rows land in; None is the default table
     text: str = Field(max_length=100_000)  # CSV: name, A Hz, B Hz (empty for a long tone), notes
 
 
@@ -375,7 +376,7 @@ def import_tone_outs(body: ToneOutImport, request: Request, admin: User = Depend
             continue
         try:
             row = ToneOutBody(name=cells[0], a_hz=float(cells[1]), b_hz=float(cells[2]) if len(cells) > 2 and cells[2] else None,
-                              notes=cells[3] if len(cells) > 3 else "")
+                              notes=cells[3] if len(cells) > 3 else "", table_id=body.table_id)
         except (IndexError, ValueError):
             if number == 1:
                 continue  # a header
@@ -400,6 +401,22 @@ def import_tone_outs(body: ToneOutImport, request: Request, admin: User = Depend
     ctx_of(request).audit("tone_out.imported", user=admin, ip=ip_of(request), details={"added": added})
     return {"added": added, "skipped": skipped, "problems": problems[:50]}
 
+@router.get("/tone-outs/export")
+def export_tone_outs(table_id: int | None = None, admin: User = Depends(admin_user), db=Depends(get_db)):
+    """One table's rows as CSV, in the shape the import reads back: name, A, B, notes."""
+    table = db.get(ToneTable, table_id) if table_id is not None else db.scalar(select(ToneTable).where(ToneTable.is_default))
+    if table is None:
+        raise HTTPException(404, "Tone table not found")
+    import csv
+    import io
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["Name", "A", "B", "Notes"])
+    for row in db.scalars(select(ToneOut).where(ToneOut.table_id == table.id).order_by(ToneOut.name)):
+        writer.writerow([row.name, row.a_hz, row.b_hz if row.b_hz is not None else "", row.notes])
+    filename = re.sub(r"[^-\w]+", "-", table.name).strip("-").lower() or "tone-outs"
+    return Response(out.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}-tones.csv"'})
 
 # --- upload systems: Broadcastify Calls nodes, ClearCut and RDIO Scanner systems ------
 SERVICE_NAMES = {"broadcastify": "Broadcastify", "clearcut": "ClearCut", "rdio": "RDIO"}

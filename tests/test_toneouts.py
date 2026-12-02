@@ -349,3 +349,47 @@ def test_pages_are_named_from_the_target_table_only(admin, ctx, tmp_path):
 def test_operators_read_the_tone_table_list(admin, operator, listener):
     assert operator.get("/api/tone-tables").status_code == 200
     assert listener.get("/api/tone-tables").status_code == 200
+
+
+def test_a_tone_out_can_move_to_another_table(admin):
+    other = admin.post("/api/admin/tone-tables", json={"name": "Station E"}).json()
+    row = admin.post("/api/admin/tone-outs", json={"name": "Station 5", "a_hz": 1006.9, "b_hz": 1530.0}).json()
+    # Moving into a table that already lists the same tones is the same refusal as creating it there.
+    admin.post("/api/admin/tone-outs", json={"table_id": other["id"], "name": "Busy", "a_hz": 1006.9, "b_hz": 1530.0})
+    clash = admin.put(f"/api/admin/tone-outs/{row['id']}",
+                      json={"table_id": other["id"], "name": row["name"], "a_hz": 1006.9, "b_hz": 1530.0})
+    assert clash.status_code == 409
+    # With the clash gone, the same PUT moves it.
+    admin.delete(f"/api/admin/tone-outs/{[r for r in admin.get('/api/admin/tone-outs').json() if r['name'] == 'Busy'][0]['id']}")
+    moved = admin.put(f"/api/admin/tone-outs/{row['id']}",
+                      json={"table_id": other["id"], "name": row["name"], "a_hz": 1006.9, "b_hz": 1530.0}).json()
+    assert moved["table_id"] == other["id"]
+
+
+def test_a_csv_import_lands_in_the_selected_table(admin):
+    other = admin.post("/api/admin/tone-tables", json={"name": "Station F"}).json()
+    text = "Station 5,1006.9,1530.0,Engine 5\nStation 6,1006.9,1563.2\n"
+    reply = admin.post("/api/admin/tone-outs/import", json={"text": text, "table_id": other["id"]}).json()
+    assert reply["added"] == 2
+    listed = [r for r in admin.get("/api/admin/tone-outs").json() if r["table_id"] == other["id"]]
+    assert sorted(r["name"] for r in listed) == ["Station 5", "Station 6"]
+
+
+def test_a_tone_table_exports_and_round_trips(admin):
+    table = admin.post("/api/admin/tone-tables", json={"name": "Station G"}).json()
+    admin.post("/api/admin/tone-outs", json={"table_id": table["id"], "name": "Station 5", "a_hz": 1006.9, "b_hz": 1530.0, "notes": "Engine 5"})
+    admin.post("/api/admin/tone-outs", json={"table_id": table["id"], "name": "All call", "a_hz": 1006.9})
+    reply = admin.get("/api/admin/tone-outs/export", params={"table_id": table["id"]})
+    assert reply.status_code == 200 and "text/csv" in reply.headers["content-type"]
+    assert "station-g-tones.csv" in reply.headers["content-disposition"]
+    assert reply.text.splitlines() == ["Name,A,B,Notes", "All call,1006.9,,", "Station 5,1006.9,1530.0,Engine 5"]
+    # What one table exports, the import reads into another whole.
+    elsewhere = admin.post("/api/admin/tone-tables", json={"name": "Station H"}).json()
+    back = admin.post("/api/admin/tone-outs/import", json={"text": reply.text, "table_id": elsewhere["id"]}).json()
+    assert back["added"] == 2
+    rows = [r for r in admin.get("/api/admin/tone-outs").json() if r["table_id"] == elsewhere["id"]]
+    assert sorted((r["name"], r["b_hz"]) for r in rows) == [("All call", None), ("Station 5", 1530.0)]
+
+
+def test_exporting_a_missing_table_is_a_404(admin):
+    assert admin.get("/api/admin/tone-outs/export", params={"table_id": 9999}).status_code == 404
