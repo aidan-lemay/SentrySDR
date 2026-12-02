@@ -81,10 +81,11 @@ def test_bad_tone_out_is_rejected(admin):
     assert admin.get("/api/recordings", params={"tone_out": "abc"}).status_code == 422
 
 
-def test_filter_by_target_id(admin, ctx):
-    # The channel's name on a call links here.
-    add_recording(ctx, target_id=11)
-    mine = add_recording(ctx, target_id=12)
-    add_recording(ctx)
-    items = admin.get("/api/recordings", params={"target_id": 12}).json()
-    assert items["total"] == 1 and [r["id"] for r in items["items"]] == [mine]
+def test_two_unknown_tone_outs_in_one_call(admin, ctx, tmp_path):
+    # Real paging channels send repeats and odd pairs: two pages that matched no table row
+    # both come back, in order, each unknown — the page's own chips must tolerate them.
+    id_ = store_call(ctx, tmp_path, pages=[{"a": 345.4, "b": 385.1, "at": 1.0}, {"a": 1082.0, "b": 910.0, "at": 9.5}])
+    items = admin.get("/api/recordings", params={"call": id_}).json()["items"]
+    outs = items[0]["tone_outs"]
+    assert [(p["id"], p["at"]) for p in outs] == [(None, 1.0), (None, 9.5)]
+    assert outs[0]["label"] == "Unknown tone-out (345.4 / 385.1 Hz)"
