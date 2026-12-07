@@ -70,13 +70,13 @@
       if (line.registration) {
         // The registration opens its record; FlightAware is offered too, beside the FAA.
         const [first, ...more] = registryLinks(line.registration);
-        row.append(bold('Registration'), ': ');
+        row.append(bold('Registration:'), ' ');
         row.append(first ? outLink(line.registration, first[1], `Look it up on ${first[0]}`) : line.registration);
         for (const [name, href] of more) row.append(' (', outLink(name, href), ')');
       } else if (line.emergency) {
-        row.append(bold('EMERGENCY'), `: ${line.emergency}`);
+        row.append(bold('EMERGENCY:'), ` ${line.emergency}`);
       } else if (line.name) {
-        row.append(bold(line.name), `: ${line.value}`);
+        row.append(bold(`${line.name}:`), ` ${line.value}`);
       } else {
         row.textContent = String(line);
       }
