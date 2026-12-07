@@ -107,6 +107,17 @@ def test_all_sources_visible_to_any_user(admin, listener):
     assert [s["name"] for s in listener.get("/api/sources").json()] == ["Source 1"]
 
 
+def test_source_view_reports_decoded_data_without_a_call(admin, ctx):
+    source = make_source(admin)
+    ctx.set_status(ctx.local_node_id, "SER1", {
+        "state": "listening", "last_heard_at": 1_700_000_000,
+        "heard": "P25p1 · WACN BB800 · SYS 280 · NAC 415 · RFSS 005 · Site 004 · TSBK",
+    })
+    row = source_row(admin, source)
+    assert row["last_heard_at"] == 1_700_000_000
+    assert row["heard"].startswith("P25p1 · WACN BB800")
+
+
 def test_source_view_hides_rtl_tcp_from_non_admins(admin, listener):
     # rtl_tcp has no authentication, so its address is admin-only.
     source = make_source(admin)
