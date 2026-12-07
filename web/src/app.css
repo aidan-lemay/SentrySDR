@@ -120,6 +120,7 @@ main { padding: .6rem; max-width: 1100px; margin: 0 auto; }
 .st-warn { color: var(--amber); }
 .st-bad { color: var(--red); font-weight: bold; }
 .flags { display: flex; flex-wrap: wrap; gap: 0 .9rem; }
+.band-dot { display: inline-block; width: .7em; height: .7em; margin-right: .25em; border-radius: 50%; vertical-align: baseline; }
 
 /* --- controls --- */
 button, .button {

@@ -2839,6 +2839,19 @@ def test_receiver_location_and_coverage(ctx, admin, listener):
     assert listener.get("/api/maps/adsb").json()["receivers"][0]["coverage"] == []  # moved: starts again
 
 
+def test_map_items_say_their_receiver_and_band(ctx, admin, listener):
+    make_source(admin, name="SDR 01")
+    ctx.update_tracks("adsb", ctx.local_node_id, "SER1", {"aircraft": [
+        {"hex": "a1", "type": "adsb_icao", "lat": 44.0, "lon": -77.0},
+        {"hex": "a2", "type": "adsr_icao", "lat": 44.1, "lon": -77.0},
+        {"hex": "a3", "type": "adsr_other"}]})
+    ctx.update_tracks("ais", ctx.local_node_id, "SER1", {"vessels": [{"mmsi": 123, "lat": 44.0, "lon": -77.0}]})
+    aircraft = {a["hex"]: a for a in listener.get("/api/maps/adsb").json()["items"]}
+    assert aircraft["a1"]["band"] == "1090" and aircraft["a1"]["receiver"] == "SDR 01"
+    assert aircraft["a2"]["band"] == "978" and aircraft["a3"]["band"] == "978"
+    assert listener.get("/api/maps/ais").json()["items"][0]["receiver"] == "SDR 01"
+
+
 def test_coverage_survives_a_restart(ctx, admin, tmp_path):
     source = make_source(admin)
     admin.put(f"/api/sources/{source}", json={"serial": "SER1", "name": "Roof", "lat": 43.0, "lon": -77.0}).raise_for_status()

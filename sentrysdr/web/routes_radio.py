@@ -1242,14 +1242,22 @@ async def live_audio(source_id: int, request: Request, target_id: int | None = N
 
 
 # --- maps ------------------------------------------------------------------
+# readsb's aircraft.json calls a UAT (978 MHz) target's address type adsr_*: an ADS-R
+# rebroadcast of a message originally sent over another link, and UAT is that link.
+UAT_ADDRESS_TYPES = frozenset({"adsr_icao", "adsr_other"})
+
+
 @router.get("/maps/{kind}")
 def map_tracks(kind: str, request: Request, _user: User = Depends(require("maps")), db=Depends(get_db)):
     if kind not in ("adsb", "ais"):
         raise HTTPException(404, "Unknown map")
     ctx = ctx_of(request)
-    items = ctx.current_tracks(kind)
+    sources = list(db.scalars(select(Source).order_by(Source.name)))
+    names = {(source.node_id, source.serial): source.name for source in sources}
+    items = ctx.current_tracks(kind, names)
     if kind == "adsb":
-        items = [{**item, "trail": ctx.trails.get(item.get("hex"))} for item in annotate_aircraft(request, db, items)]
+        items = [{**item, "band": "978" if str(item.get("type") or "") in UAT_ADDRESS_TYPES else "1090",
+                  "trail": ctx.trails.get(item.get("hex"))} for item in annotate_aircraft(request, db, items)]
     # "emergency" on the map means a confirmed one. readsb's own field of that name ("none" for most aircraft) is replaced.
     active = ctx.emergencies.active(kind)
     items = [{**{k: v for k, v in item.items() if k != "emergency"},
@@ -1257,7 +1265,9 @@ def map_tracks(kind: str, request: Request, _user: User = Depends(require("maps"
              for item in items]
     winners = schedule.resolve(list(db.scalars(select(Recorder))), datetime.now(ctx.cfg.tz))
     receivers = []
-    for source in db.scalars(select(Source).where(Source.lat.is_not(None), Source.lon.is_not(None)).order_by(Source.name)):
+    for source in sources:
+        if source.lat is None or source.lon is None:
+            continue
         active = winners.get(source.id)
         target = db.get(Target, active.target_id) if active else None
         record = ctx.coverage().get(str(source.id))

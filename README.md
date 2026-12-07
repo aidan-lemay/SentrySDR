@@ -254,6 +254,8 @@ Only calls that finish after you start are played, never a backlog. Browsers onl
 
 The Maps page shows aircraft from every ADS-B receiver, and ships from every AIS one, merged.
 
+- **Receiver:** the info box for an aircraft or ship says which SDR's data it came from.
+- **1090 and 978:** aircraft heard over 978 MHz UAT are green, and 1090 MHz ADS-B ones are blue; a legend above the map shows which is which.
 - **Trails:** a line behind each aircraft for its last 10 minutes.
 - **Receivers:** give an SDR a location (latitude, longitude, and optionally antenna height) under **Admin > SDR sources**, and it shows as a square. Anyone who can see maps sees where it is.
 - **Coverage:** for each located ADS-B receiver, an outline through the farthest aircraft it has heard in each 10° direction. Positions over 450 km away are ignored as bad decodes. It's saved, so it survives restarts, and starts again if the receiver is moved.
@@ -262,7 +264,7 @@ Trails and coverage can each be turned off above the map.
 
 ## Aircraft and ship emergencies
 
-SentrySDR watches the ADS-B and AIS data every receiver already reports, from slaves too, for emergencies. An aircraft or ship in one is drawn larger and in red on the map with its label always showing (everything else is blue), and listed in a banner above the map.
+SentrySDR watches the ADS-B and AIS data every receiver already reports, from slaves too, for emergencies. An aircraft or ship in one is drawn larger and in red on the map with its label always showing (everything else is blue, or green for 978 MHz UAT), and listed in a banner above the map.
 
 | Kind | What's watched for |
 |---|---|

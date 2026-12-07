@@ -50,9 +50,12 @@
   function popup(item) {
     const node = document.createElement('div');
     const lines = kind === 'adsb'
-      ? [label(item), item.registration ? { registration: item.registration } : null, `Hex ${item.hex}`, item.alt_baro != null ? `Altitude ${item.alt_baro} ft` : null, item.gs != null ? `Speed ${Math.round(item.gs)} kt` : null]
+      ? [label(item), item.registration ? { registration: item.registration } : null, `Hex ${item.hex}`,
+         item.band ? `${item.band} MHz${item.band === '978' ? ' UAT' : ' ADS-B'}` : null,
+         item.alt_baro != null ? `Altitude ${item.alt_baro} ft` : null, item.gs != null ? `Speed ${Math.round(item.gs)} kt` : null]
       : [label(item), `MMSI ${item.mmsi}`, item.speed != null ? `Speed ${item.speed} kt` : null, item.destination ? `To ${item.destination}` : null];
     if (item.emergency) lines.unshift(`EMERGENCY: ${item.emergency}`);
+    if (item.receiver) lines.push(`Source ${item.receiver}`);
     for (const line of lines.filter(Boolean)) {
       const row = document.createElement('div');
       if (line.registration) {
@@ -135,16 +138,20 @@
 
   function draw() {
     if (!markerLayer) return;
-    const hue = getComputedStyle(document.documentElement).getPropertyValue('--viz').trim() || '#2a78d6';
+    const style = getComputedStyle(document.documentElement);
+    const hue = style.getPropertyValue('--viz').trim() || '#2a78d6';
+    const uat = style.getPropertyValue('--green').trim() || '#0a6200';
     drawReceivers(hue);
     trailLayer.clearLayers();
     const here = new Set();
     for (const item of located) {
+      // 978 targets are green; everything on 1090 stays the one map blue.
+      const color = kind === 'adsb' && item.band === '978' ? uat : hue;
       if (kind === 'adsb' && showTrails && item.trail?.length > 1) {
-        L.polyline(item.trail, { color: hue, weight: 2, opacity: 0.6, interactive: false }).addTo(trailLayer);
+        L.polyline(item.trail, { color, weight: 2, opacity: 0.6, interactive: false }).addTo(trailLayer);
       }
       here.add(keyOf(item));
-      place(item, hue);
+      place(item, color);
     }
     for (const [key, marker] of markers) {
       if (!here.has(key)) {
@@ -220,6 +227,10 @@
 <div class="flags">
   {#if kind === 'adsb'}<label class="tick small"><input type="checkbox" bind:checked={showTrails} onchange={draw} /> Trails</label>{/if}
   {#if kind === 'adsb'}<label class="tick small"><input type="checkbox" bind:checked={showCoverage} onchange={draw} /> Coverage</label>{/if}
+  {#if kind === 'adsb'}
+    <span class="small"><span class="band-dot" style:background="var(--viz)"></span>1090</span>
+    <span class="small"><span class="band-dot" style:background="var(--green)"></span>978</span>
+  {/if}
 </div>
 <div class="box">
   <div class="map" bind:this={host}></div>
