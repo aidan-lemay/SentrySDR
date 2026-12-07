@@ -79,8 +79,20 @@ build_acarsdec() {
 
 build_uat() {
   # dump978-fa talks to the stick through SoapySDR, so that comes first (and its rtlsdr module).
-  # dump978 itself also needs Boost: libboost-program-options-dev, libboost-regex-dev and
-  # libboost-filesystem-dev on Debian/Raspberry Pi OS, and librtlsdr-dev as readsb already does.
+  # Its C++ needs Boost's headers (asio, optional) and libraries (program-options, regex,
+  # filesystem): libboost-dev and friends on Debian/Raspberry Pi OS, and librtlsdr-dev as
+  # readsb already does. Compiling and linking a minimal program is the whole gate.
+  if ! printf '%s\n' \
+      '#include <boost/asio.hpp>' \
+      '#include <boost/optional.hpp>' \
+      '#include <boost/program_options.hpp>' \
+      '#include <boost/regex.hpp>' \
+      '#include <boost/filesystem.hpp>' \
+      'int main() {}' |
+      g++ -x c++ - -lboost_program_options -lboost_regex -lboost_filesystem -o /dev/null 2>/dev/null; then
+    echo "dump978-fa needs Boost: install your distro's packages (libboost-dev libboost-program-options-dev libboost-regex-dev libboost-filesystem-dev on Debian/Raspberry Pi OS)" >&2
+    return 1
+  fi &&
   fetch SoapySDR https://github.com/pothosware/SoapySDR.git &&
   cmake -S "$SRC/SoapySDR" -B "$SRC/SoapySDR/build" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$PREFIX" &&
@@ -107,7 +119,7 @@ for name in readsb ais tar1090 dsd acarsdec uat; do
 done
 
 echo "=== summary ==="
-for name in readsb ais tar1090 dsd acarsdec; do
+for name in readsb ais tar1090 dsd acarsdec uat; do
   printf '%-8s %s\n' "$name" "${RESULT[$name]}"
 done
 exit "$status"
