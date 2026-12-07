@@ -310,7 +310,8 @@ class Context:
             self._widen_coverage(node_id, serial, data["aircraft"])
         self.emergencies.check(kind, node_id, serial, data[field])
         with self._tracks_lock:
-            self.tracks.setdefault(kind, {})[f"{node_id}:{serial}"] = {"at": time.time(), "data": data}
+            self.tracks.setdefault(kind, {})[f"{node_id}:{serial}"] = {
+                "at": time.time(), "data": data, "node_id": node_id, "serial": serial}
 
     def _log_ingest_failure(self, future) -> None:
         """The ACARS ingest runs unawaited; a database error would otherwise vanish."""
@@ -395,8 +396,11 @@ class Context:
         self._receivers = (0.0, {})
         self.save_coverage()
 
-    def current_tracks(self, kind: str) -> list[dict]:
-        """Merge every receiver's view. The freshest report wins for duplicates."""
+    def current_tracks(self, kind: str, receiver_names: dict[tuple[int, str], str] | None = None) -> list[dict]:
+        """Merge every receiver's view. The freshest report wins for duplicates.
+
+        With receiver_names, each item also says which source reported it: the source whose
+        report was freshest for that aircraft or ship."""
         field, identity = ("aircraft", "hex") if kind == "adsb" else ("vessels", "mmsi")
         cutoff = time.time() - TRACK_EXPIRY_SECONDS
         merged: dict[str, dict] = {}
@@ -404,9 +408,12 @@ class Context:
             reports = list(self.tracks.get(kind, {}).values())
         for report in sorted(reports, key=lambda r: r["at"]):
             if report["at"] >= cutoff:
+                name = None
+                if receiver_names is not None:
+                    name = receiver_names.get((report["node_id"], report["serial"])) or report["serial"]
                 for item in report["data"].get(field, []):
                     if isinstance(item, dict) and item.get(identity) is not None:
-                        merged[str(item[identity])] = item
+                        merged[str(item[identity])] = {**item, "receiver": name} if name is not None else item
         return list(merged.values())
 
     # --- peer manifest ----------------------------------------------------
