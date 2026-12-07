@@ -46,24 +46,37 @@
     return link;
   }
 
+  function bold(text) {
+    const element = document.createElement('strong');
+    element.textContent = text;
+    return element;
+  }
+
   // Remote data is only ever placed with textContent, never parsed as HTML.
   function popup(item) {
     const node = document.createElement('div');
+    const detail = (name, value) => ({ name, value });
     const lines = kind === 'adsb'
-      ? [label(item), item.registration ? { registration: item.registration } : null, `Hex ${item.hex}`,
-         item.band ? `${item.band} MHz${item.band === '978' ? ' UAT' : ' ADS-B'}` : null,
-         item.alt_baro != null ? `Altitude ${item.alt_baro} ft` : null, item.gs != null ? `Speed ${Math.round(item.gs)} kt` : null]
-      : [label(item), `MMSI ${item.mmsi}`, item.speed != null ? `Speed ${item.speed} kt` : null, item.destination ? `To ${item.destination}` : null];
-    if (item.emergency) lines.unshift(`EMERGENCY: ${item.emergency}`);
-    if (item.receiver) lines.push(`Source ${item.receiver}`);
+      ? [label(item), item.registration ? { registration: item.registration } : null, detail('Hex', item.hex),
+         item.band ? detail('Band', `${item.band} MHz${item.band === '978' ? ' UAT' : ' ADS-B'}`) : null,
+         item.alt_baro != null ? detail('Altitude', `${item.alt_baro} ft`) : null,
+         item.gs != null ? detail('Speed', `${Math.round(item.gs)} kt`) : null]
+      : [label(item), detail('MMSI', item.mmsi), item.speed != null ? detail('Speed', `${item.speed} kt`) : null,
+         item.destination ? detail('Destination', item.destination) : null];
+    if (item.emergency) lines.unshift({ emergency: item.emergency });
+    if (item.receiver) lines.push(detail('Source', item.receiver));
     for (const line of lines.filter(Boolean)) {
       const row = document.createElement('div');
       if (line.registration) {
         // The registration opens its record; FlightAware is offered too, beside the FAA.
         const [first, ...more] = registryLinks(line.registration);
-        row.append('Registration ');
+        row.append(bold('Registration'), ': ');
         row.append(first ? outLink(line.registration, first[1], `Look it up on ${first[0]}`) : line.registration);
         for (const [name, href] of more) row.append(' (', outLink(name, href), ')');
+      } else if (line.emergency) {
+        row.append(bold('EMERGENCY'), `: ${line.emergency}`);
+      } else if (line.name) {
+        row.append(bold(line.name), `: ${line.value}`);
       } else {
         row.textContent = String(line);
       }
