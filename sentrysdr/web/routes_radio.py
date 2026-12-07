@@ -206,6 +206,7 @@ def _source_view(ctx: Context, db, source: Source, winners: dict, recorders: lis
         "error": status.get("error", ""), "in_call": status.get("in_call", False),
         "note": status.get("note", ""), "feeds": status.get("feeds") or {},
         "call_started": status.get("call_started"), "last_call_at": status.get("last_call_at"),
+        "last_heard_at": status.get("last_heard_at"), "heard": status.get("heard", ""),
         "locked": bool(base and base.locked),
         "base_recorder_id": base.id if base else None,
         "base_target_id": base.target_id if base else None,

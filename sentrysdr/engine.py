@@ -28,6 +28,8 @@ from .config import Config
 log = logging.getLogger("sentrysdr.engine")
 
 READ_SIZE = 4096
+HEARD_MAX = 300  # the status line's share of a source row
+HEARD_PUBLISH_SECONDS = 1.0  # dsd-fme prints a sync every ~180 ms; the browser needs far fewer
 RESTART_MIN = 2.0
 RESTART_MAX = 60.0
 PRESENCE_SECONDS = 3.0  # how often a running SDR checks its stick is still plugged in
@@ -253,6 +255,78 @@ class PcmFramer:
         return mixed.tobytes()
 
 
+class DecoderHeard:
+    """A one-line summary of what a digital decoder last heard, from its stderr.
+
+    A control channel produces no voice, so dsd-fme's frame-sync lines are the only
+    sign that the target is alive. They name the protocol and, for P25, the system
+    and site; the message line that follows adds what was decoded (a TSBK type, an
+    HDU, a Synchronization Broadcast with its clock).
+    """
+
+    def __init__(self):
+        self.at: float | None = None
+        self.note = ""
+        self._base = ""
+        self._detail_text = ""
+        self._clock = ""
+        self._detail = 0
+
+    def _compose(self) -> str:
+        return " · ".join(part for part in (self._base, self._detail_text, self._clock) if part)[:HEARD_MAX]
+
+    def feed(self, line: str) -> bool:
+        # dsd-fme prefixes its sync lines with a clock: "15:49:56 Sync: +P25p1 ...".
+        text = re.sub(r"\x1b\[[0-9;]*m", "", line)
+        text = re.sub(r"^\[?\d{1,2}:\d{2}:\d{2}\]?\s+", "", text).strip()
+        if not text or text.startswith(("Sync: no sync", "Total ", "Exiting.")):
+            return False
+        if text.startswith("Sync:"):
+            self.at = time.time()
+            self._base = _heard_summary(text)
+            self._detail = 0
+            if not self.note:  # keep the last complete message; a bare sync alone says less
+                self.note = self._compose()
+            return True
+        if self.at is not None and self._detail < 2 and not text.startswith(
+                ("Audio ", "Decoding ", "Enabling ", "Build Version", "MBElib", "CODEC2")):
+            if self._detail == 0:
+                self._detail_text = text
+                self._detail = 1
+                self.note = self._compose()
+                return True
+            if text.startswith("Date:"):  # Synchronization Broadcast: "Date: ... Time: ... UTC"
+                self._clock = re.sub(r"\s+", " ", text[5:].replace("Time:", "", 1)).strip()
+                self._detail = 2
+                self.note = self._compose()
+                return True
+        return False
+
+
+def _heard_summary(line: str) -> str:
+    """'Sync: +P25p1 WACN: BB800; SYS: 280; ... TSBK' as 'P25p1 · WACN BB800 · ... · TSBK'."""
+    match = re.match(r"Sync:\s*([+-]?[A-Za-z0-9]+)\b(.*)", line)
+    if not match:
+        return line[:HEARD_MAX]
+    parts = [match.group(1).lstrip("+-")]
+    rest = match.group(2)
+    for label, pattern in (
+            ("WACN", r"\bWACN:\s*([0-9A-F]+)"), ("SYS", r"\bSYS:\s*(\d+)"),
+            ("NAC", r"\bNAC(?:/CC)?:\s*([0-9A-F]+)"), ("RFSS", r"\bRFSS:\s*(\d+)"),
+            ("Site", r"\bSite:\s*(\d+)")):
+        found = re.search(pattern, rest, re.IGNORECASE)
+        if found:
+            parts.append(f"{label} {found.group(1)}")
+    for kind in ("TSBK", "VPDU", "CSBK", "HDU", "LDU1", "LDU2"):
+        if re.search(rf"\b{kind}\b", rest):
+            parts.append(kind)
+            break
+    found = re.search(r"\bduid:\s*([0-9A-F]+)", rest, re.IGNORECASE)
+    if found:
+        parts.append(f"DUID {found.group(1).upper()}")
+    return " · ".join(parts)[:HEARD_MAX]
+
+
 class VolumeControl:
     """Scale 16-bit audio. At 0 dB it passes the audio through untouched.
 
@@ -467,6 +541,9 @@ class Worker:
         self.in_call = False
         self.call_started: float | None = None
         self.last_call_at: float | None = None
+        self.last_heard_at: float | None = None  # the decoder last locked onto any frame, voice or data
+        self.heard = ""  # what that frame was, for a source with no call to show
+        self._heard_published = 0.0
         self.note = ""  # an informational warning that outlives the error field
         self.feed_status: dict = {}
         self.rtl_tcp: dict = {}  # address and whether a client is connected, while serving rtl_tcp
@@ -488,6 +565,8 @@ class Worker:
             "in_call": self.in_call,
             "call_started": self.call_started,
             "last_call_at": self.last_call_at,
+            "last_heard_at": self.last_heard_at,
+            "heard": self.heard,
             "note": self.note,
             "feeds": self.feed_status,
             "rtl_tcp": self.rtl_tcp,
@@ -504,6 +583,16 @@ class Worker:
         if error is not None:
             self.error = error
         self.sup.status(self.serial, self.snapshot())
+
+    def _decoder_line(self, heard: DecoderHeard, line: str) -> None:
+        if not heard.feed(line):
+            return
+        self.last_heard_at = heard.at
+        self.heard = heard.note
+        now = time.monotonic()
+        if not self._heard_published or now - self._heard_published >= HEARD_PUBLISH_SECONDS:
+            self._heard_published = now
+            self._publish()
 
     async def apply(self, spec: dict | None) -> None:
         if self.measuring:
@@ -524,6 +613,7 @@ class Worker:
             self.spec = spec
             self.channel_status = {}
             self.load = None
+            self.last_heard_at, self.heard, self._heard_published = None, "", 0.0
             if spec is None:
                 self.feed_status, self.rtl_tcp = {}, {}  # nothing is running, so nothing is feeding or listening
                 self._publish("idle", "")
@@ -783,6 +873,7 @@ class Worker:
         volume = VolumeControl()
         audio_filter = AudioFilter()
         digital = spec["modulation"] in pipelines.DIGITAL
+        heard = DecoderHeard() if digital else None
         tail = ToolTail()
         procs: list[asyncio.subprocess.Process] = []
         tasks: list[asyncio.Task] = []
@@ -812,7 +903,10 @@ class Worker:
                 )
 
             procs.append(proc)
-            tasks.append(asyncio.create_task(_log_stderr(self.serial, proc.stderr, tail, self._on_reset)))
+            tasks.append(asyncio.create_task(_log_stderr(
+                self.serial, proc.stderr, tail, self._on_reset,
+                on_line=(lambda text: self._decoder_line(heard, text)) if heard is not None else None,
+            )))
             self._publish("listening", "")
             open_since: float | None = None
             warn_stuck = spec["squelch"] is not None and not digital

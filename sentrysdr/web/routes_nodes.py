@@ -425,6 +425,8 @@ def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message
                     "state": str(status.get("state", ""))[:16], "error": str(status.get("error", ""))[:300],
                     "in_call": bool(status.get("in_call")), "call_started": _epoch(status.get("call_started")),
                     "last_call_at": _epoch(status.get("last_call_at")),
+                    "last_heard_at": _epoch(status.get("last_heard_at")),
+                    "heard": str(status.get("heard") or "")[:300],
                     "note": str(status.get("note") or "")[:300], "feeds": clean_feed_status(status.get("feeds")),
                     "rtl_tcp": clean_rtl_tcp_status(status.get("rtl_tcp")),
                     "channels": clean_channel_status(status.get("channels")),

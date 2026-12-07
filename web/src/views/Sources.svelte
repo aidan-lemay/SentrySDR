@@ -43,6 +43,8 @@
   const assignable = (source) => targets.filter((t) => t.kind !== 'rtltcp' || isAdmin || t.id === source.base_target_id);
   // Only voice targets make calls. An idle SDR still offers the calls it made before.
   const records = (source) => !source.active_target || ['audio', 'multi'].includes(source.active_target.kind);
+  // A digital target can decode frames without making a call, so either kind of frame counts.
+  const lastActivity = (source) => Math.max(source.last_call_at ?? 0, source.last_heard_at ?? 0) || null;
   // Multi-channel: NFM, FM and AM targets can share one SDR. Keep in step with pipelines.MULTI_MODES.
   const MULTI_MODES = ['nfm', 'fm', 'am'];
   const channelChoices = (source) => targets.filter((t) => t.kind === 'audio' && MULTI_MODES.includes(t.modulation)
@@ -360,6 +362,7 @@
               <div>
                 {#if source.in_call}<span class="st-air">ON AIR</span><br />{/if}
                 <span class={stateClass(source.state)}>{STATE_LABELS[source.state] ?? source.state}</span>
+                {#if source.heard}<br /><span class="small" title="Last frame the digital decoder read, even without a call">{source.heard}</span>{/if}
                 {#if source.locked}<br /><span class="st-warn">Locked</span>{/if}
                 {#if source.error}<br /><span class="st-bad small wrap-any">{source.error}</span>{/if}
                 {#if source.note}<br /><span class="st-warn small">{source.note}</span>{/if}
@@ -376,7 +379,7 @@
               </div>
             </td>
             {#if records(source)}
-              <td class="w-when" data-label="Last activity"><span class="small">{formatTime(source.last_call_at)}</span></td>
+              <td class="w-when" data-label="Last activity"><span class="small">{formatTime(lastActivity(source))}</span></td>
             {:else}
               <td class="wide-only"></td><!-- this target doesn't make calls -->
             {/if}

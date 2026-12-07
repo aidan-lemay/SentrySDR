@@ -197,6 +197,47 @@ async def test_digital_pipeline_pipes_tuner_into_decoder(tmp_path):
     assert calls[0][0]["modulation"] == "p25p1"
 
 
+def test_decoder_heard_summarizes_control_data():
+    heard = engine.DecoderHeard()
+    assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.at
+    assert heard.note == "P25p1 · WACN BB800 · SYS 280 · NAC 415 · RFSS 005 · Site 004 · TSBK"
+    assert heard.feed(" Synchronization Broadcast")
+    assert heard.feed("  Date: 2026.12.07 Time: 20:41:07 UTC")
+    assert heard.note.endswith("2026.12.07 20:41:07 UTC")
+    assert heard.feed("15:50:00 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.feed("  MFID 90 (Moto); Opcode: 0E; 0000000000000000")
+    assert "MFID 90" in heard.note and heard.note.endswith("2026.12.07 20:41:07 UTC")
+    assert not heard.feed("Sync: no sync")
+
+
+async def test_digital_data_updates_status_without_a_call(tmp_path):
+    bins = tmp_path / "bin"
+    install_tool(bins, "rtl_fm", "#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+    install_tool(bins, "dsd-fme", """#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK\\n")
+sys.stderr.write(" Synchronization Broadcast\\n")
+sys.stderr.write("  Date: 2026.12.07 Time: 20:41:07 UTC\\n")
+sys.stderr.flush()
+time.sleep(1.1)
+sys.stderr.write("15:49:57 Sync: +P25p1 NAC/CC: 415;  TSBK\\n")
+sys.stderr.flush()
+time.sleep(60)
+""")
+    calls, statuses = [], {}
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), calls, statuses=statuses)
+    try:
+        await sup.apply({"SER1": spec(modulation="p25p1")})
+        assert await wait_for(lambda: any(
+            s.get("heard", "").endswith("20:41:07 UTC") for s in statuses.get("SER1", [])))
+        assert statuses["SER1"][-1]["last_heard_at"]
+        assert "WACN BB800" in statuses["SER1"][-1]["heard"]
+        assert calls == []
+    finally:
+        await sup.shutdown()
+
+
 async def test_ais_pipeline_publishes_vessels(tmp_path):
     bins = tmp_path / "bin"
     install_tool(bins, "AIS-catcher", "#!/usr/bin/env python3\nimport time\nfor i in range(30):\n  print('{\"mmsi\":123,\"lat\":1.0,\"lon\":2.0}',flush=True);time.sleep(0.1)\ntime.sleep(60)\n")
@@ -1232,8 +1273,9 @@ def test_acars_floods_are_capped(ctx, monkeypatch):
 
 def test_slave_times_are_checked(ctx):
     from sentrysdr.web.routes_nodes import handle_agent_message, _epoch
-    handle_agent_message(ctx, 7, ["S"], {"t": "status", "sources": {"S": {"state": "x", "last_call_at": "nan", "call_started": "<b>"}}})
+    handle_agent_message(ctx, 7, ["S"], {"t": "status", "sources": {"S": {"state": "x", "last_call_at": "nan", "call_started": "<b>", "last_heard_at": 1.7e9, "heard": "P25p1"}}})
     assert ctx.status[(7, "S")]["last_call_at"] is None and ctx.status[(7, "S")]["call_started"] is None
+    assert ctx.status[(7, "S")]["last_heard_at"] == 1.7e9 and ctx.status[(7, "S")]["heard"] == "P25p1"
     assert _epoch(1.7e9) == 1.7e9 and _epoch(float("inf")) is None and _epoch(-5) is None
 
 
