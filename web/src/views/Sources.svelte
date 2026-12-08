@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { api, arrangeSources, DEFAULT_GAIN_DB, feedLabel, formatMHz, formatTime, formatDuration, nearestStep, antennaUsable, problemNote, STATE_LABELS, stickProblems } from '../lib.js';
+  import { api, arrangeSources, feedLabel, formatMHz, formatTime, formatDuration, nearestStep, antennaUsable, problemNote, STATE_LABELS, stickProblems } from '../lib.js';
   import Notice from '../Notice.svelte';
   import { NOTICE_MS } from '../notice.svelte.js';
   import GainField from '../GainField.svelte';
@@ -17,6 +17,13 @@
   let drafts = $state({});
   let notices = $state({});
   let recent = $state({});
+  let resetAt = $state({});
+  const lastTuned = {};
+  // Calls belong to the source, but a retune makes the old ones misleading. A change
+  // in the frequencies this source is actually listening to starts a new call list.
+  const tunedKey = (source) => source.active_target?.kind === 'multi'
+    ? source.channels.map((c) => c.frequency_hz).sort((a, b) => a - b).join(',')
+    : String(source.active_target?.frequency_hz ?? '');
   let measures = $state({});
   // This user's own order and groups, set on the My account page. Collapsing a group is done here.
   let layout = $state({ items: [] });
@@ -54,12 +61,14 @@
 
   async function refresh() {
     try {
-      [sources, targets, recorders] = await Promise.all([
-        api('sources'), api('targets'), api('recorders'),
-        // A failed call-list fetch shouldn't sink the whole refresh: try again on the next one.
-        ...Object.keys(callsOpen).map((id) => loadRecent(id).catch(() => {})),
-      ]);
+      [sources, targets, recorders] = await Promise.all([api('sources'), api('targets'), api('recorders')]);
       for (const source of sources) {
+        const tuned = tunedKey(source);
+        if (lastTuned[source.id] !== undefined && lastTuned[source.id] !== tuned) {
+          resetAt[source.id] = Date.now() / 1000;
+          if (callsOpen[source.id]) recent[source.id] = [];
+        }
+        lastTuned[source.id] = tuned;
         drafts[source.id] ??= { target: '', editing: false, channel: '' };
         // Follow changes made elsewhere, unless this user is mid-selection.
         if (!drafts[source.id].editing) drafts[source.id].target = source.base_target_id ?? '';
@@ -68,6 +77,9 @@
           if (measures[source.id].target !== '') chooseTarget(source);
         }
       }
+      // Load after the retune check above, so a cleared list starts from new calls rather
+      // than reloading the old frequency's calls in the same refresh.
+      await Promise.all(Object.keys(callsOpen).map((id) => loadRecent(id).catch(() => {})));
       error = '';
     } catch (failure) {
       error = failure.message;
@@ -197,16 +209,17 @@
   const gainLabel = (gain) => (gain === null || gain === undefined ? 'AGC' : `${gain} dB`);
   const optionalNumber = (value) => (value === '' || value === null ? null : Number(value));
 
-  // Loads what's saved for the chosen target, since a squelch only suits its own gain.
-  // A running channel of a multi-channel SDR is measured live, at the SDR's own gain, without pausing it.
+  // A running channel of a multi-channel SDR is measured live, at the SDR's own gain,
+  // without pausing it.
   const liveChannel = (source, targetId) => source.multichannel && source.active_target?.kind === 'multi'
     && source.channels.some((c) => c.target_id === Number(targetId) && c.fits);
 
   function chooseTarget(source) {
     const m = measures[source.id];
     const saved = profileFor(source, m.target);
-    m.gain = source.multichannel ? (source.gain_db ?? '') : saved ? (saved.gain_db ?? '') : (source.gain_db ?? DEFAULT_GAIN_DB);
-    if (!saved && source.gain_db == null) m.gain = nearestStep(source.gain_steps, m.gain) ?? m.gain;  // the default may not be a step
+    // The measurement starts at the source's own gain. A saved profile only supplies the
+    // squelch; its old gain doesn't override what this SDR is actually running at now.
+    m.gain = source.gain_db ?? '';
     m.squelch = saved?.squelch ?? '';
     m.result = null;
   }
@@ -246,7 +259,8 @@
   let autoplaying = $state({});
 
   async function loadRecent(id) {
-    const reply = await api(`recordings?source_id=${id}&limit=5`);
+    const since = resetAt[id];
+    const reply = await api(`recordings?source_id=${id}&limit=5${since ? `&start=${since}` : ''}`);
     if (callsOpen[id]) recent[id] = reply.items;  // unless it was closed meanwhile
     if (autoplaying[id]) player.offer(reply.items);
   }
@@ -431,7 +445,7 @@
                     {#if call.transcript}<div class="transcript small">{call.transcript}</div>{/if}
                   </div>
                 {:else}
-                  <p class="dim small">No calls recorded on this source yet.</p>
+                  <p class="dim small">{resetAt[source.id] ? 'No new calls since the frequency changed.' : 'No calls recorded on this source yet.'}</p>
                 {/each}
                 <p class="small"><a href={`#/recordings?source_id=${source.id}`}>All calls from this source</a></p>
               {/if}
