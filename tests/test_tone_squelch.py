@@ -240,6 +240,43 @@ async def test_a_single_channel_sdr_keeps_only_the_right_calls(tmp_path, rule, e
     assert [meta.get("tone") for meta, *_ in calls] == expected
 
 
+@pytest.mark.parametrize("rule, label", [("dcs:432", "DCS 432N"), ("ctcss:179.9", "179.9 Hz")])
+async def test_tone_squelch_and_a_qc2_page_do_not_cut_each_other(tmp_path, rule, label):
+    """A guarded call can also carry a QC2 page. The tone squelch must keep the page's
+    stretch (DCS holds after its opening burst; CTCSS is continuous), and the page
+    decoder must still find it in the untrimmed part."""
+    speech = np.concatenate([voice(1.0), tone(1006.9, 1.0), tone(1530.0, 3.0), voice(1.0)])
+    if rule.startswith("dcs:"):
+        audio = np.concatenate([dcs("432", seconds=1.0), speech])
+    else:
+        audio = tone(179.9, seconds=len(speech) / FS) + speech
+    pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+    recording = tmp_path / "audio.raw"
+    recording.write_bytes(pcm)
+    fake = f"""#!/usr/bin/env python3
+import pathlib, sys, time
+data = pathlib.Path({str(recording)!r}).read_bytes()
+for start in range(0, len(data), 3200):
+    sys.stdout.buffer.write(data[start:start + 3200]); sys.stdout.buffer.flush(); time.sleep(0.01)
+time.sleep(60)
+"""
+    install_tool(tmp_path / "bin", "rtl_fm", fake)
+    calls = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[tmp_path / "bin"], hang_seconds=0.4), calls)
+    try:
+        await sup.apply({"SER1": spec(tone_squelch=rule, tone_outs=True, tone_filter="high")})
+        for _ in range(200):
+            if calls:
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        await sup.shutdown()
+    meta = calls[0][0]
+    assert meta["tone"] == label
+    pages = meta.get("pages") or []
+    assert any(abs(p["a"] - 1006.9) < 3 and abs(p["b"] - 1530.0) < 3 for p in pages)
+
+
 async def test_tone_squelch_off_collects_nothing(tmp_path):
     install_tool(tmp_path / "bin", "rtl_fm", FAKE_TONES)
     calls = []
