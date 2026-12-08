@@ -66,13 +66,21 @@ build_dsd() {
 }
 
 build_acarsdec() {
-  # JSON output needs cJSON (libcjson-dev on Debian/Raspberry Pi OS).
-  if ! pkg-config --exists libcjson; then
-    echo "acarsdec needs cJSON: install your distro's package (libcjson-dev on Debian/Raspberry Pi OS)" >&2
-    return 1
-  fi &&
+  # The app runs acarsdec with --rtlsdr and JSON output, so those are the only inputs
+  # and outputs that matter. cJSON and librtlsdr come from the distro (libcjson-dev and
+  # librtlsdr-dev on Debian/Raspberry Pi OS). Everything else is disabled: auto-detecting
+  # a partial libacars, paho-mqtt, SoapySDR, airspy or SDRplay install makes this build
+  # fail on machines that only have the runtime package or an old header.
+  for package in libcjson librtlsdr; do
+    if ! pkg-config --exists "$package"; then
+      echo "acarsdec needs $package: install your distro's package (libcjson-dev and librtlsdr-dev on Debian/Raspberry Pi OS)" >&2
+      return 1
+    fi
+  done &&
   fetch acarsdec https://github.com/f00b4r0/acarsdec.git &&
-  cmake -S "$SRC/acarsdec" -B "$SRC/acarsdec/build" -DCMAKE_BUILD_TYPE=Release &&
+  cmake -S "$SRC/acarsdec" -B "$SRC/acarsdec/build" -DCMAKE_BUILD_TYPE=Release \
+        -DRTLSDR=ON -DCJSON=ON -DSOAPYSDR=OFF -DAIRSPY=OFF -DSDRPLAY=OFF \
+        -DSNDFILE=OFF -DALSA=OFF -DLIBACARS=OFF -DMQTT=OFF &&
   cmake --build "$SRC/acarsdec/build" -j"$JOBS" &&
   install -m755 "$SRC/acarsdec/build/acarsdec" "$PREFIX/bin/acarsdec"
 }
