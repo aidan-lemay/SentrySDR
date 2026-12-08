@@ -115,8 +115,8 @@ export function formatSchedule(recorder, timeZone) {
   return `${days} · ${recorder.schedule_start}–${recorder.schedule_end}`;
 }
 
-// Where new gain boxes start. Tested on air on R820T and R828D sticks. Empty means AGC.
-export const DEFAULT_GAIN_DB = 40.2;
+// Where new gain boxes start: AGC, the same empty value every gain field uses.
+export const DEFAULT_GAIN_DB = '';
 
 export const STATE_LABELS = {
   listening: 'Listening', idle: 'Idle', error: 'Fault', offline: 'Offline', measuring: 'Measuring noise',
