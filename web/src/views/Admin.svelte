@@ -5,7 +5,7 @@
   import { clearAfter, NOTICE_MS } from '../notice.svelte.js';
   import GainField from '../GainField.svelte';
 
-  const TABS = [['users', 'Users'], ['sources', 'SDR sources'], ['antennas', 'Antennas'], ['nodes', 'Nodes'], ['bans', 'Bans'], ['audit', 'Audit log'], ['settings', 'Settings'], ['uploads', 'Uploads and feeds'], ['email', 'Email'], ['toneouts', 'Tone-outs'], ['warnings', 'Warnings']];
+  const TABS = [['users', 'Users'], ['sources', 'SDR sources'], ['antennas', 'Antennas'], ['nodes', 'Nodes'], ['peerlinks', 'Peer links'], ['peering', 'Peering'], ['bans', 'Bans'], ['audit', 'Audit log'], ['settings', 'Settings'], ['uploads', 'Uploads and feeds'], ['email', 'Email'], ['toneouts', 'Tone-outs'], ['warnings', 'Warnings']];
   const MUTE_CHOICES = [['1', '1 hour'], ['4', '4 hours'], ['8', '8 hours'], ['24', '1 day'], ['72', '3 days'], ['168', '1 week'], ['', 'Until I unmute it']];
   const PERMISSIONS = [
     ['listen_live', 'Listen live'], ['listen_recordings', 'Play recordings'], ['download', 'Download'],
@@ -45,6 +45,20 @@
 
   let nodeName = $state('');
   let enrollment = $state(null);
+
+  // --- peer links: keys this master hands out, so other masters can dial in here
+  let peerLinks = $state([]);
+  let peerLinkName = $state('');
+  let peerLinkKey = $state(null);
+
+  // --- peering: links this master dials out on, with the key the other master gave me
+  const blankPeer = () => ({ id: null, name: '', url: '', key: '', shares: [], grants: { tracks: false, listen: false, calls: false }, enabled: true });
+  let peerLinksOut = $state([]);
+  let peerShareSources = $state([]);  // my sources, for the share checkboxes
+  let peerForm = $state(blankPeer());
+  // A serial can appear on more than one of my nodes; share it once.
+  const shareChoices = $derived(peerShareSources.filter((s, i) => peerShareSources.findIndex((o) => o.serial === s.serial) === i));
+  const shareName = (serial) => shareChoices.find((s) => s.serial === serial)?.name ?? serial;
 
   let bans = $state([]);
   let ban = $state({ kind: 'ip', value: '', reason: '' });
@@ -94,6 +108,8 @@
     sources: async () => { [sources, available, antennas] = await Promise.all([api('sources'), api('sources/available'), api('antennas')]); },
     antennas: async () => { antennas = await api('antennas'); },
     nodes: async () => { nodes = await api('nodes'); },
+    peerlinks: async () => { peerLinks = await api('admin/peer-links'); },
+    peering: async () => { [peerLinksOut, peerShareSources] = await Promise.all([api('admin/peer-links'), api('sources')]); },
     bans: async () => { bans = await api('admin/bans'); },
     audit: async () => { audit = await api(`admin/audit?limit=200${auditSearch ? `&search=${encodeURIComponent(auditSearch)}` : ''}`); },
     settings: async () => { settings = await api('admin/settings'); systems = await api('admin/upload-systems'); },
@@ -111,6 +127,7 @@
     message = '';
     selected = null;
     oneTimeSecret = null;
+    peerLinkKey = null;
     enrollment = null;
     if (location.hash !== `#/admin?tab=${next}`) history.replaceState(null, '', `#/admin?tab=${next}`);
     run(loaders[next]);
@@ -372,6 +389,64 @@
     dispatchEvent(new Event('warnings-changed'));
   }, quiet ? `No warnings when ${node.name} is offline.` : `${node.name} warns when offline again.`);
 
+  // --- peer links
+  const GRANTS = [['tracks', 'Tracks'], ['listen', 'Listen'], ['calls', 'Calls']];
+  const grantText = (grants) => GRANTS.filter(([id]) => grants?.[id]).map(([, label]) => label).join(', ') || 'None';
+
+  async function addPeerLink(event) {
+    event.preventDefault();
+    const reply = await run(() => api('admin/peer-links', { method: 'POST', body: { name: peerLinkName.trim() } }));
+    if (reply) {
+      peerLinkKey = reply;
+      peerLinkName = '';
+      await loaders.peerlinks();
+    }
+  }
+
+  async function copyKey(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      message = 'Copied to the clipboard.';
+    } catch {
+      message = "Couldn't copy. Select it and copy by hand.";
+    }
+  }
+
+  const revokePeerLink = (link) => confirm(`Revoke ${link.name}? It disconnects, and needs a new key to come back.`) && run(async () => {
+    await api(`admin/peer-links/${link.id}`, { method: 'DELETE' });
+    await loaders.peerlinks();
+  }, `${link.name} revoked.`);
+
+  // --- peering
+  async function savePeer(event) {
+    event.preventDefault();
+    const done = peerForm.id
+      ? await run(() => api(`admin/peer-links/${peerForm.id}`, { method: 'PUT', body: { name: peerForm.name.trim(), shares: peerForm.shares, grants: peerForm.grants, enabled: peerForm.enabled } }), 'Link saved.')
+      : await run(() => api('admin/peer-links', { method: 'POST', body: { name: peerForm.name.trim(), url: peerForm.url.trim(), key: peerForm.key.trim() } }), 'Link added.');
+    if (done) {
+      peerForm = blankPeer();
+      await loaders.peering();
+    }
+  }
+
+  function editPeerLink(link) {
+    peerForm = {
+      id: link.id, name: link.name, url: link.url, key: '', shares: [...(link.shares ?? [])],
+      grants: { tracks: false, listen: false, calls: false, ...(link.grants ?? {}) }, enabled: link.enabled !== false,
+    };
+    document.getElementById('peer-form')?.scrollIntoView();
+  }
+
+  const setPeerEnabled = (link, enabled) => run(async () => {
+    await api(`admin/peer-links/${link.id}`, { method: 'PUT', body: { enabled } });
+    await loaders.peering();
+  }, enabled ? `${link.name} enabled.` : `${link.name} disabled. Its shared sources stay listed there, but nothing new arrives from it.`);
+
+  const removePeerLink = (link) => confirm(`Remove link ${link.name}? The saved key is deleted.`) && run(async () => {
+    await api(`admin/peer-links/${link.id}`, { method: 'DELETE' });
+    await loaders.peering();
+  }, `${link.name} removed.`);
+
   // --- warnings: muted for this admin only
   const muteWarning = (warning) => run(async () => {
     const hours = muteFor[warning.key] ?? '8';
@@ -530,7 +605,7 @@
     event.preventDefault();
     const body = { name: toneOutForm.name.trim(), a_hz: Number(toneOutForm.a_hz), b_hz: toneOutForm.b_hz === '' ? null : Number(toneOutForm.b_hz), notes: toneOutForm.notes.trim() };
     const path = toneOutForm.id ? `admin/tone-outs/${toneOutForm.id}` : 'admin/tone-outs';
-    if (!toneOutForm.id) body.table_id = Number(toneTableId);
+    body.table_id = Number(toneOutForm.table_id ?? toneTableId);  // on an edit, changing this moves the row
     if (await run(() => api(path, { method: toneOutForm.id ? 'PUT' : 'POST', body }), 'Tone-out saved.')) {
       toneOutForm = blankToneOut();
       await loaders.toneouts();
@@ -542,9 +617,29 @@
   }
   async function importToneOuts(event) {
     event.preventDefault();
-    const reply = await run(() => api('admin/tone-outs/import', { method: 'POST', body: { text: toneOutCsv } }),
+    const reply = await run(() => api('admin/tone-outs/import', { method: 'POST', body: { text: toneOutCsv, table_id: Number(toneTableId) } }),
       (r) => `Added ${r.added}${r.skipped ? `, skipped ${r.skipped} already listed` : ''}.${r.problems.length ? ' ' + r.problems.join(' ') : ''}`);
     if (reply) { toneOutCsv = ''; await loaders.toneouts(); }
+  }
+
+  async function exportToneOuts() {
+    // The selected table's rows, in the CSV shape the import reads back.
+    error = '';
+    try {
+      const response = await fetch(`api/admin/tone-outs/export?table_id=${toneTableId}`, { credentials: 'same-origin' });
+      if (!response.ok) {
+        error = (await response.json().catch(() => ({}))).detail ?? `Export failed (${response.status})`;
+        return;
+      }
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = `${(toneTable?.name ?? 'tone-outs').replace(/[^\w-]+/g, '-').toLowerCase()}-tones.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    } catch {
+      error = "Can't reach the server. Check your connection.";
+      scrollTo(0, 0);
+    }
   }
 
   // --- upload systems: Broadcastify, ClearCut and RDIO
@@ -1017,6 +1112,115 @@
   </form>
 {/if}
 
+{#if tab === 'peerlinks'}
+  {#if peerLinkKey}
+    <div class="warn">
+      Key for <strong>{peerLinkKey.name}</strong>, shown once. Copy it now, it won't be shown again. Send it to the other master's administrator, who puts it in their Peering page and dials out to this server with it.
+      <div class="secret">{peerLinkKey.key}</div>
+      <button type="button" onclick={() => copyKey(peerLinkKey.key)}>Copy</button>
+    </div>
+  {/if}
+  <div class="box">
+    <table class="table">
+      <thead><tr><th>Name</th><th>Status</th><th>Grants</th><th>Created</th><th>Actions</th></tr></thead>
+      {#each peerLinks as link (link.id)}
+        <tbody>
+          <tr>
+            <td class="title-cell">{link.name}</td>
+            <td data-label="Status"><span class={link.status === 'active' ? 'st-ok' : 'st-bad'}>{link.status}</span></td>
+            <td data-label="Grants"><span class="small">{grantText(link.grants)}</span></td>
+            <td data-label="Created"><span class="small">{formatTime(link.created_at)}</span></td>
+            <td>
+              <div class="buttons" style="margin:0">
+                <button class="bad" onclick={() => revokePeerLink(link)}>Revoke</button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      {/each}
+    </table>
+  </div>
+  <form onsubmit={addPeerLink}>
+    <fieldset>
+      <legend>Give another master a key</legend>
+      <label class="field"><span>Name</span><input bind:value={peerLinkName} required maxlength="120" /></label>
+      <div class="buttons form-buttons"><button class="main">Create key</button></div>
+    </fieldset>
+  </form>
+{/if}
+
+{#if tab === 'peering'}
+  <p class="small dim">Each link dials out to the other master with the key it gave me. Nothing of mine is reachable there unless I share it under the link.</p>
+  <div class="box">
+    <table class="table">
+      <thead><tr><th>Name</th><th>Their address</th><th>Status</th><th>Shares</th><th>Grants</th><th>Actions</th></tr></thead>
+      {#each peerLinksOut as link (link.id)}
+        <tbody>
+          <tr>
+            <td class="title-cell">{link.name}</td>
+            <td data-label="Their address"><span class="mono small">{link.url}</span></td>
+            <td data-label="Status">
+              <span>
+                <span class={link.enabled ? 'st-ok' : 'st-warn'}>{link.enabled ? 'enabled' : 'disabled'}</span>
+                {#if link.enabled}<br /><span class="small">{link.last_seen ? `Last seen ${formatTime(link.last_seen)}` : 'Never connected'}</span>{/if}
+                {#if link.last_error}<br /><span class="st-bad small wrap-any">{link.last_error}</span>{/if}
+              </span>
+            </td>
+            <td data-label="Shares"><span class="small">{link.shares?.length ? link.shares.map(shareName).join(', ') : 'Nothing'}</span></td>
+            <td data-label="Grants"><span class="small">{grantText(link.grants)}</span></td>
+            <td>
+              <div class="buttons" style="margin:0">
+                <label class="tick small"><input type="checkbox" checked={link.enabled} onchange={(event) => setPeerEnabled(link, event.target.checked)} /> Enabled</label>
+                <button onclick={() => editPeerLink(link)}>Edit</button>
+                <button class="bad" onclick={() => removePeerLink(link)}>Remove</button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      {/each}
+    </table>
+  </div>
+  <form id="peer-form" onsubmit={savePeer}>
+    <fieldset>
+      <legend>{peerForm.id ? `Link ${peerForm.name}` : 'Add a peer link'}</legend>
+      <label class="field"><span>Name</span><input bind:value={peerForm.name} required maxlength="120" /></label>
+      {#if peerForm.id}
+        <div class="field top"><span>Shares</span>
+          <div>
+            {#each shareChoices as source (source.serial)}
+              <label class="tick"><input type="checkbox" value={source.serial} bind:group={peerForm.shares} /> {source.name}{source.node_name ? ` (${source.node_name})` : ''}</label>
+            {:else}
+              <p class="small dim">No sources set up yet.</p>
+            {/each}
+            <span class="hint">Nothing of mine is reachable on the other master unless it's checked here.</span>
+          </div>
+        </div>
+        <div class="field top"><span>Grants</span>
+          <div>
+            <label class="tick"><input type="checkbox" bind:checked={peerForm.grants.tracks} /> Tracks: send ACARS positions</label>
+            <label class="tick"><input type="checkbox" bind:checked={peerForm.grants.listen} /> Listen: let it listen to my sources live</label>
+            <label class="tick"><input type="checkbox" bind:checked={peerForm.grants.calls} /> Calls: let it store my uploaded calls</label>
+          </div>
+        </div>
+        <div class="field"><span>Enabled</span>
+          <label class="tick"><input type="checkbox" bind:checked={peerForm.enabled} /> Dial out to this master</label>
+        </div>
+      {:else}
+        <label class="field"><span>Their address</span><input class="mono" bind:value={peerForm.url} required placeholder="https://their-master.example.com" />
+          <span class="hint">The other master's address, as its own users reach it.</span>
+        </label>
+        <label class="field"><span>The key it gave me</span><input class="mono" bind:value={peerForm.key} required />
+          <span class="hint">Shown once on the other master's Peer links page.</span>
+        </label>
+      {/if}
+      <div class="buttons form-buttons">
+        <button class="main">{peerForm.id ? 'Save' : 'Add link'}</button>
+        {#if peerForm.id}<button type="button" onclick={() => (peerForm = blankPeer())}>Cancel</button>{/if}
+      </div>
+    </fieldset>
+  </form>
+{/if}
+
 {#if tab === 'bans'}
   <form onsubmit={addBan}>
     <fieldset>
@@ -1234,7 +1438,14 @@
   <form onsubmit={saveToneOut}>
     <fieldset>
       <legend>{toneOutForm.id ? 'Edit tone-out' : `Add a tone-out to ${toneTable?.name ?? 'the default table'}`}</legend>
-      <label class="field"><span>Name</span><input bind:value={toneOutForm.name} maxlength="120" required placeholder="Station 5" /></label>
+      {#if toneOutForm.id}
+        <label class="field"><span>Table</span>
+          <select bind:value={toneOutForm.table_id}>
+            {#each toneTables as table (table.id)}<option value={table.id}>{table.name}{table.is_default ? ' (default)' : ''}</option>{/each}
+          </select>
+          <span class="hint">Changing this moves the tone-out to that table.</span>
+        </label>
+      {/if}
       <label class="field"><span>A tone (Hz)</span><input class="mono" type="number" inputmode="decimal" step="0.1" min="250" max="3200" bind:value={toneOutForm.a_hz} required /></label>
       <label class="field"><span>B tone (Hz)</span><input class="mono" type="number" inputmode="decimal" step="0.1" min="250" max="3200" bind:value={toneOutForm.b_hz} /><span class="hint">Empty for a single long tone.</span></label>
       <label class="field"><span>Notes</span><input bind:value={toneOutForm.notes} maxlength="300" /></label>
@@ -1246,9 +1457,10 @@
   <form onsubmit={importToneOuts}>
     <fieldset>
       <legend>Import</legend>
-      <p class="small">CSV: name, A tone, B tone, notes. Duplicates are skipped.</p>
+      <p class="small">CSV: name, A tone, B tone, notes. Duplicates are skipped. Rows land in <strong>{toneTable?.name ?? 'the default table'}</strong>, the selected table above.</p>
       <textarea class="mono" rows="6" bind:value={toneOutCsv} placeholder="Station 5,1006.9,1530.0,Engine 5 and Rescue 5"></textarea>
-      <div class="buttons form-buttons"><button class="main" disabled={!toneOutCsv.trim()}>Import</button></div>
+      <div class="buttons form-buttons"><button class="main" disabled={!toneOutCsv.trim()}>Import</button>
+        <button type="button" onclick={exportToneOuts}>Export {toneTable?.name ?? 'table'}</button></div>
     </fieldset>
   </form>
 {/if}

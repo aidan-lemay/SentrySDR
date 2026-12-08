@@ -27,7 +27,7 @@ from .config import Config
 from .engine import UNPLUGGED, MeasureError, Supervisor
 from .live import LiveHub
 from .tuner_hub import TunerHub
-from .models import AcarsMessage, AuditLog, ToneOut, ToneTable, TrackEmergency, UploadSystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
+from .models import AcarsMessage, AuditLog, PeerLink, ToneOut, ToneTable, TrackEmergency, UploadSystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
 from .sdr import enumerate_serials
 from .security import RateLimiter, SecretBox
 
@@ -167,6 +167,8 @@ class Context:
         self._station_id: str | None = None  # cached airframes_station_id, read per message by the ingest thread
         self.live = LiveHub(cfg, self._live_demand)
         self.node_links: dict[int, object] = {}
+        self.peer_connectors: list = []  # our side of each peer link we share feeds over
+        self.peer_grants: dict[int, dict] = {}  # each peer's hello grants, for live demands
         self.tuners = TunerHub(self._tuner_send)
         self.acars_duplicates = acars.Duplicates()
         self.airframes = acars.AirframesFeed()
@@ -278,8 +280,11 @@ class Context:
     def _live_demand(self, key: str, on: bool) -> None:
         node_id, _, serial = key.partition(":")
         link = self.node_links.get(int(node_id))
-        if link is not None:
-            link.request_live(serial, on)
+        if link is None:
+            return
+        if getattr(link, "is_peer", False) and not self.peer_grants.get(int(node_id), {}).get("listen"):
+            return  # the peer's hello didn't grant live audio, so we never ask for it
+        link.request_live(serial, on)
 
     def update_tracks(self, kind: str, node_id: int, serial: str, data: dict) -> None:
         if kind == "acars":
@@ -305,7 +310,8 @@ class Context:
             self._widen_coverage(node_id, serial, data["aircraft"])
         self.emergencies.check(kind, node_id, serial, data[field])
         with self._tracks_lock:
-            self.tracks.setdefault(kind, {})[f"{node_id}:{serial}"] = {"at": time.time(), "data": data}
+            self.tracks.setdefault(kind, {})[f"{node_id}:{serial}"] = {
+                "at": time.time(), "data": data, "node_id": node_id, "serial": serial}
 
     def _log_ingest_failure(self, future) -> None:
         """The ACARS ingest runs unawaited; a database error would otherwise vanish."""
@@ -390,8 +396,11 @@ class Context:
         self._receivers = (0.0, {})
         self.save_coverage()
 
-    def current_tracks(self, kind: str) -> list[dict]:
-        """Merge every receiver's view. The freshest report wins for duplicates."""
+    def current_tracks(self, kind: str, receiver_names: dict[tuple[int, str], str] | None = None) -> list[dict]:
+        """Merge every receiver's view. The freshest report wins for duplicates.
+
+        With receiver_names, each item also says which source reported it: the source whose
+        report was freshest for that aircraft or ship."""
         field, identity = ("aircraft", "hex") if kind == "adsb" else ("vessels", "mmsi")
         cutoff = time.time() - TRACK_EXPIRY_SECONDS
         merged: dict[str, dict] = {}
@@ -399,10 +408,41 @@ class Context:
             reports = list(self.tracks.get(kind, {}).values())
         for report in sorted(reports, key=lambda r: r["at"]):
             if report["at"] >= cutoff:
+                name = None
+                if receiver_names is not None:
+                    name = receiver_names.get((report["node_id"], report["serial"])) or report["serial"]
                 for item in report["data"].get(field, []):
                     if isinstance(item, dict) and item.get(identity) is not None:
-                        merged[str(item[identity])] = item
+                        merged[str(item[identity])] = {**item, "receiver": name} if name is not None else item
         return list(merged.values())
+
+    # --- peer manifest ----------------------------------------------------
+    def accept_peer(self, node_id: int, name: str, version: str | None, build: str | None,
+                    manifest: list[dict], grants: dict) -> None:
+        """Take a peer's hello: identify it and upsert the sources it shares. Its grants
+        are stored on the Node row and the link's own row, so the admin page keeps them
+        between visits."""
+        with self.db() as session:
+            node = session.get(Node, node_id)
+            if node is None:
+                return
+            node.name, node.serials = name or node.name, [item["serial"] for item in manifest]
+            node.version, node.build, node.grants = version, build, grants
+            self.peer_grants[node_id] = grants
+            link = session.scalar(select(PeerLink).where(PeerLink.node_id == node_id))
+            if link is not None:
+                link.grants, link.last_seen, link.last_error = grants, time.time(), ""
+            for item in manifest:
+                source = session.scalar(
+                    select(Source).where(Source.node_id == node_id, Source.serial == item["serial"]))
+                if source is None:
+                    source = Source(node_id=node_id, serial=item["serial"])
+                    session.add(source)
+                source.name, source.multichannel = item["name"], item["multichannel"]
+                source.peer_meta = {"kind": item["kind"], "modulation": item["modulation"],
+                                    "frequency_hz": item["frequency_hz"]}
+            session.commit()
+        self.kick()
 
     # --- desired state ----------------------------------------------------
     def assignments(self, local_now: datetime | None = None) -> dict[int, dict[str, dict]]:
@@ -414,6 +454,12 @@ class Context:
             for source_id, (actives, bases) in schedule.resolve_sets(recorders, local_now).items():
                 source = session.get(Source, source_id)
                 if source is None:
+                    continue
+                node = session.get(Node, source.node_id)
+                if node is not None and node.is_peer:
+                    # A peer keeps control of its own SDRs. An adoption recorder still shows
+                    # on the source and names the target that runs on incoming calls, but no
+                    # assignment is ever pushed at a peer.
                     continue
                 try:
                     running, multi, _ = self.running_recorders(session, source, actives, bases)
@@ -561,6 +607,8 @@ class Context:
         return link.send({"t": "tuner", "serial": serial, "command": command})
 
     async def restart_sdr(self, node: Node, serial: str) -> None:
+        if node.is_peer:
+            raise MeasureError("Commands aren't sent to a peer.")
         if node.is_local:
             if self.supervisor is None:
                 raise MeasureError("Radios aren't running on this server.")
@@ -573,6 +621,8 @@ class Context:
 
     def restart_service(self, node: Node) -> None:
         """Ask a node's service to stop cleanly. Under systemd (Restart=always) it starts again by itself."""
+        if node.is_peer:
+            raise MeasureError("Commands aren't sent to a peer.")
         if node.is_local:
             if self.loop is None:
                 raise MeasureError("The service isn't running its background tasks.")
@@ -589,6 +639,8 @@ class Context:
 
     async def measure(self, node: Node, serial: str, request: dict) -> dict:
         """Measure on the node that holds the SDR. Raises MeasureError with a user-facing reason."""
+        if node.is_peer:
+            raise MeasureError("Commands aren't sent to a peer.")
         if node.is_local:
             if self.supervisor is None:
                 raise MeasureError("Radios aren't running on this server.")
@@ -644,6 +696,23 @@ class Context:
             self.loop.call_soon_threadsafe(self.wake.set)
 
     # --- call ingest ------------------------------------------------------
+    def _adopted_peer_target(self, session, meta: dict) -> Target | None:
+        """The target this server currently has adopted onto a peer source, if any.
+
+        An adoption is an ordinary recorder on the peer's source; the peer keeps control of
+        its own SDR, so nothing is ever pushed downstream for it. What we adopt it for is
+        that incoming calls then carry our target's identity, and our uploads, keywords and
+        alerting run on them.
+        """
+        source = session.get(Source, meta.get("source_id")) if meta.get("source_id") else None
+        node = session.get(Node, source.node_id) if source else None
+        if node is None or not node.is_peer:
+            return None
+        recorders = list(session.scalars(select(Recorder).where(Recorder.source_id == source.id)))
+        actives, bases = schedule.resolve_sets(recorders, datetime.now(self.cfg.tz)).get(source.id, ([], []))
+        running, _, _ = self.running_recorders(session, source, actives, bases)
+        return session.get(Target, running[0].target_id) if running else None
+
     def store_call(self, meta: dict, audio: Path, node_name: str, move: bool = True) -> bool:
         """Persist a finished call. Returns False for a duplicate id (safe retry)."""
         call_id = meta["id"]
@@ -653,6 +722,11 @@ class Context:
         with self.db() as session:
             if session.get(Recording, call_id):
                 return False
+            adopted = self._adopted_peer_target(session, meta)
+            if adopted is not None:
+                # An adopted peer call keeps B's frequency and modulation as received, but
+                # its target identity becomes ours, so uploads, keywords and alerting attach.
+                meta = {**meta, "target_id": adopted.id, "target_name": adopted.name}
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(audio), destination) if move else shutil.copy(audio, destination)
             recording = Recording(
@@ -710,25 +784,75 @@ class Context:
         return path if path.is_relative_to(root) and path.is_file() else None
 
     # --- background loops -------------------------------------------------
+    def _load_peer_connectors(self) -> list:
+        """The sharer's end of every enabled outbound peer link. Read once at start; a
+        link's row is edited or added between restarts. A link this server issued has
+        no address of its own: the other master dials in, never us out."""
+        from .peer import PeerConnector
+        with self.db() as session:
+            rows = session.scalars(select(PeerLink).where(PeerLink.enabled.is_(True),
+                                                          PeerLink.url.is_not(None))).all()
+            return [PeerConnector(self, row) for row in rows]
+
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
         self.wake = asyncio.Event()
 
+        # Our side of each peer link we share feeds over. The engine's callbacks below
+        # fan out to them at the same points a slave taps its own Supervisor.
+        connectors = await asyncio.to_thread(self._load_peer_connectors)
+        self.peer_connectors = connectors
+        self.peer_tasks = [asyncio.create_task(connector.run(), name=f"peer-{connector.link_id}")
+                          for connector in connectors]
+        self.tasks.extend(self.peer_tasks)
+        node_id = self.local_node_id
+
         async def call_sink(meta: dict, path: Path) -> None:
+            for connector in self.peer_connectors:  # live: a restarted link list takes effect at once
+                await connector.spool_call(meta, path)  # a copy, so our own recording keeps its file
             await asyncio.to_thread(self.store_call, meta, path, self.cfg.node_name)
 
-        node_id = self.local_node_id
+        def pcm(serial, data, rate):
+            self.live.feed(self.live_key(node_id, serial), data, rate)
+            for connector in self.peer_connectors:
+                connector.on_pcm(serial, data, rate)
+
+        def tracks(kind, serial, data):
+            self.update_tracks(kind, node_id, serial, data)
+            for connector in self.peer_connectors:
+                connector.on_tracks(kind, serial, data)
+
+        def status(serial, data):
+            self.set_status(node_id, serial, data)
+            for connector in self.peer_connectors:
+                connector.on_status(serial, data)
+
         self.supervisor = Supervisor(
-            self.cfg, call_sink,
-            pcm=lambda serial, data, rate: self.live.feed(self.live_key(node_id, serial), data, rate),
-            tracks=lambda kind, serial, data: self.update_tracks(kind, node_id, serial, data),
-            status=lambda serial, data: self.set_status(node_id, serial, data),
+            self.cfg, call_sink, pcm=pcm, tracks=tracks, status=status,
             enumerate_fn=self.enumerate,
             tuner_out=lambda serial, kind, data: self.tuners.from_node(node_id, serial, kind, data),
         )
         for coroutine in (self._scheduler_loop, self._upload_loop, self._transcript_loop, self._retention_loop, self._email_loop,
                           self.tuners.run):
             self.tasks.append(asyncio.create_task(coroutine(), name=coroutine.__name__))
+
+    async def restart_peer_links(self) -> None:
+        """A saved, added or deleted peer link takes effect now, not at the next start.
+        The fan-out callbacks read self.peer_connectors, so new links feed at once."""
+        for task in getattr(self, "peer_tasks", []):
+            task.cancel()
+        await asyncio.gather(*getattr(self, "peer_tasks", []), return_exceptions=True)
+        connectors = await asyncio.to_thread(self._load_peer_connectors)
+        self.peer_connectors = connectors
+        self.peer_tasks = [asyncio.create_task(connector.run(), name=f"peer-{connector.link_id}")
+                           for connector in connectors]
+        self.tasks.extend(self.peer_tasks)
+
+    def restart_peer_links_soon(self) -> None:
+        """From a threadpool admin route: put the restart on the loop, where tasks live."""
+        if self.loop is not None:
+            self.loop.call_soon_threadsafe(
+                lambda: self.tasks.append(asyncio.create_task(self.restart_peer_links())))
 
     async def stop(self) -> None:
         if self._coverage:
@@ -785,6 +909,8 @@ class Context:
         desired = await asyncio.to_thread(self.assignments)
         await self.supervisor.apply(desired.get(self.local_node_id, {}))
         for node_id, link in list(self.node_links.items()):
+            if getattr(link, "is_peer", False):
+                continue  # feeds only: nothing is ever pushed at a peer
             await link.send_desired(desired.get(node_id, {}))
 
     async def _upload_loop(self) -> None:

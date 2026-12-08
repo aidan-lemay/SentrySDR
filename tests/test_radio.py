@@ -107,6 +107,17 @@ def test_all_sources_visible_to_any_user(admin, listener):
     assert [s["name"] for s in listener.get("/api/sources").json()] == ["Source 1"]
 
 
+def test_source_view_reports_decoded_data_without_a_call(admin, ctx):
+    source = make_source(admin)
+    ctx.set_status(ctx.local_node_id, "SER1", {
+        "state": "listening", "last_heard_at": 1_700_000_000,
+        "heard": "P25p1 · WACN BB800 · SYS 280 · NAC 415 · RFSS 005 · Site 004 · TSBK",
+    })
+    row = source_row(admin, source)
+    assert row["last_heard_at"] == 1_700_000_000
+    assert row["heard"].startswith("P25p1 · WACN BB800")
+
+
 def test_source_view_hides_rtl_tcp_from_non_admins(admin, listener):
     # rtl_tcp has no authentication, so its address is admin-only.
     source = make_source(admin)
@@ -2837,6 +2848,19 @@ def test_receiver_location_and_coverage(ctx, admin, listener):
     ctx.save_coverage()
     admin.put(f"/api/sources/{source}", json={"serial": "SER1", "name": "Roof", "lat": 45.0, "lon": -77.0}).raise_for_status()
     assert listener.get("/api/maps/adsb").json()["receivers"][0]["coverage"] == []  # moved: starts again
+
+
+def test_map_items_say_their_receiver_and_band(ctx, admin, listener):
+    make_source(admin, name="SDR 01")
+    ctx.update_tracks("adsb", ctx.local_node_id, "SER1", {"aircraft": [
+        {"hex": "a1", "type": "adsb_icao", "lat": 44.0, "lon": -77.0},
+        {"hex": "a2", "type": "adsr_icao", "lat": 44.1, "lon": -77.0},
+        {"hex": "a3", "type": "adsr_other"}]})
+    ctx.update_tracks("ais", ctx.local_node_id, "SER1", {"vessels": [{"mmsi": 123, "lat": 44.0, "lon": -77.0}]})
+    aircraft = {a["hex"]: a for a in listener.get("/api/maps/adsb").json()["items"]}
+    assert aircraft["a1"]["band"] == "1090" and aircraft["a1"]["receiver"] == "SDR 01"
+    assert aircraft["a2"]["band"] == "978" and aircraft["a3"]["band"] == "978"
+    assert listener.get("/api/maps/ais").json()["items"][0]["receiver"] == "SDR 01"
 
 
 def test_coverage_survives_a_restart(ctx, admin, tmp_path):
