@@ -105,6 +105,33 @@ def test_an_inverted_code_reads_as_its_partner():
     assert found(dcs("023", invert=True) + voice()) == ("dcs", "047N")
 
 
+def test_a_strong_low_voice_does_not_break_dcs():
+    """A repeater's voice can have more 120 Hz energy than the DCS code, which used to
+    flip point-sampled bits. The filtered, integrated bits still read the code."""
+    t = np.arange(int(3.0 * FS)) / FS
+    audio = dcs("432") + voice() + 0.8 * np.sin(2 * np.pi * 120 * t)
+    assert found(audio) == ("dcs", "432N")
+
+
+def test_a_strong_low_voice_alone_is_not_dcs():
+    t = np.arange(int(3.0 * FS)) / FS
+    assert found(voice() + 0.8 * np.sin(2 * np.pi * 120 * t)) is None
+
+
+def test_a_dcs_call_with_strong_low_voice_is_kept_whole():
+    """The code is continuous under the voice, so every window should find it. This used
+    to keep only the first second of a call, cutting off the voice after it."""
+    t = np.arange(int(3.0 * FS)) / FS
+    audio = dcs("432") + voice() + 0.8 * np.sin(2 * np.pi * 120 * t)
+    collector = subaudible.Collector()
+    pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+    for start in range(0, len(pcm), 6400):
+        collector.feed(pcm[start:start + 6400])
+    spans, heard = subaudible.kept_spans(collector.samples, collector.rate, "dcs:432", 3.0)
+    assert heard == ("dcs", "432N")
+    assert spans and spans[0][0] == 0 and spans[-1][1] == 3.0
+
+
 def test_every_code_has_one_word_and_the_table_knows_all_its_rotations():
     words = {subaudible._golay_word(code) for code in subaudible.DCS_CODES}
     assert len(words) == len(subaudible.DCS_CODES)
@@ -312,10 +339,19 @@ def test_neighbouring_tones_dont_open_each_other():
 
 
 def test_dcs_stretches():
+    # An opening code holds a scanner open through the voice and tail until carrier loss.
     call = np.concatenate([dcs("664") + voice(), voice(1.5) * 0.2])
     result = spans(call, "dcs:664")
-    assert kept(result) == pytest.approx(3.0, abs=0.4) and result[1] == ("dcs", "664N")
+    assert kept(result) == pytest.approx(4.5, abs=0.4) and result[1] == ("dcs", "664N")
     assert spans(dcs("023") + voice(), "dcs:664")[0] == []
+
+
+def test_a_dcs_opening_burst_keeps_the_voice_after_it():
+    """Some radios send DCS as a short opening burst, then voice. The call must not be
+    cut down to the burst."""
+    call = np.concatenate([dcs("432", seconds=1.0), voice(seconds=2.0)])
+    result = spans(call, "dcs:432")
+    assert kept(result) == pytest.approx(3.0, abs=0.4) and result[1] == ("dcs", "432N")
 
 
 FAKE_LATE_TONE = """\
