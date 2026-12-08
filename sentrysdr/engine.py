@@ -453,11 +453,11 @@ class CallWriter:
         self.handle.write(chunk)
         self.bytes += len(chunk)
 
-    async def finish(self) -> None:
+    async def finish(self) -> bool:
         self.handle.close()
         try:
             if self.duration < self.cfg.min_call_seconds:
-                return
+                return False
             trimmed = 0.0
             if self.strict:
                 # The call's whole length: the collector stops at MAX_COLLECT_SECONDS, but a span
@@ -468,7 +468,7 @@ class CallWriter:
                 if self.duration < self.cfg.min_call_seconds:
                     log.info("[%s] call on %s dropped: no %s in it", self.serial, self.spec.get("target_name"),
                              self.spec["tone_squelch"])
-                    return
+                    return False
             else:
                 # 51 Goertzel passes over up to ten minutes of samples: like its siblings, off the loop.
                 tone = await asyncio.to_thread(self.subaudio.identify) if self.subaudio is not None else None
@@ -491,11 +491,11 @@ class CallWriter:
                 log.error("[%s] encoding timed out after 60 s: %s", self.serial, self.spec.get("target_name"))
                 await stop_process(proc)
                 mp3.unlink(missing_ok=True)
-                return
+                return False
             if proc.returncode != 0:
                 log.error("[%s] encoding failed: %s", self.serial, err.decode(errors="replace")[:300])
                 mp3.unlink(missing_ok=True)
-                return
+                return False
             spec = self.spec
             meta = {
                 "id": self.id,
@@ -520,6 +520,7 @@ class CallWriter:
                 meta["pages"] = pages
                 log.info("[%s] tone-out on %s: %s", self.serial, spec.get("target_name"), pages)
             await self.sink(meta, mp3)
+            return True
         finally:
             self.raw_path.unlink(missing_ok=True)
 
@@ -909,6 +910,7 @@ class Worker:
             )))
             self._publish("listening", "")
             open_since: float | None = None
+            shown = False  # a blip shorter than min_call_seconds is not a call, so don't show ON AIR
             warn_stuck = spec["squelch"] is not None and not digital
 
             while True:
@@ -918,7 +920,7 @@ class Worker:
                     open_since = None
                     if writer:
                         self._save(writer)
-                        writer = None
+                        writer, shown = None, False
                     if self.error:
                         self._publish(error="")
                     continue
@@ -931,14 +933,18 @@ class Worker:
                 live = self.spec or spec
                 if writer is None:
                     writer = CallWriter(cfg, live, self.serial, rate, self.sup.tmp_dir, self.sup.call_sink)
-                    self.in_call, self.call_started = True, writer.started_at
-                    self._publish()
+                    shown = False
                 if writer.subaudio is not None and not digital:
                     writer.subaudio.feed(chunk)  # before the tone filter takes the tone out
                 if not digital:
                     chunk = audio_filter(chunk, spec["modulation"], live.get("tone_filter"), rate)
                 chunk = volume(chunk, live.get("volume_db", 0))
                 writer.write(chunk)
+                if not shown and writer.duration >= cfg.min_call_seconds:
+                    # On air only once the call is long enough to be kept, as a multi-channel does.
+                    shown = True
+                    self.in_call, self.call_started = True, writer.started_at
+                    self._publish()
                 self.sup.pcm(self.serial, chunk, rate)
                 # Measured across max_call_seconds splits, which don't close the squelch.
                 open_since = open_since or time.monotonic()
@@ -946,7 +952,7 @@ class Worker:
                     self._publish(error=SQUELCH_STUCK_WARNING)
                 if writer.duration >= cfg.max_call_seconds:
                     self._save(writer)  # stuck carriers and continuous mode
-                    writer = None
+                    writer, shown = None, False
             await asyncio.gather(*(p.wait() for p in procs), return_exceptions=True)
             await _drained(*tasks)
             return exit_message("radio process", proc.returncode, tail)
@@ -1122,9 +1128,9 @@ class Worker:
         if not still_open:
             state["open_since"] = None
         if state.get("shown"):
-            self.channel_status.setdefault(str(target_id), {}).update(in_call=False, call_started=None, last_call_at=time.time())
+            self.channel_status.setdefault(str(target_id), {}).update(in_call=False, call_started=None)
             self._sync_call_state()
-        task = asyncio.create_task(self._finish(writer), name=f"save-{writer.id}")
+        task = asyncio.create_task(self._finish(writer, target_id), name=f"save-{writer.id}")
         self._saving.add(task)
         task.add_done_callback(self._saving.discard)
 
@@ -1154,17 +1160,33 @@ class Worker:
         encoded, and a retune or shutdown can't interrupt it halfway: stop() waits.
         """
         self.in_call, self.call_started = False, None
-        self.last_call_at = time.time()
         self._publish()
         task = asyncio.create_task(self._finish(writer), name=f"save-{writer.id}")
         self._saving.add(task)
         task.add_done_callback(self._saving.discard)
 
-    async def _finish(self, writer: CallWriter) -> None:
+    async def _finish(self, writer: CallWriter, target_id: int | None = None) -> None:
+        duration = writer.duration
         try:
-            await writer.finish()
+            saved = await writer.finish()
         except Exception:
             log.exception("[%s] failed to save call %s", self.serial, writer.id)
+            return
+        if not saved:
+            if (writer.strict and duration >= self.cfg.min_call_seconds
+                    and (not self.note or self.note.startswith("Last call on "))):
+                self._set_note(f"Last call on {writer.spec.get('target_name')} was dropped: no "
+                               f"{writer.spec['tone_squelch']} in it.")
+            return
+        # Last activity means a call that was actually saved, not one that passed by.
+        if target_id is not None:
+            self.channel_status.setdefault(str(target_id), {})["last_call_at"] = time.time()
+            self._sync_call_state()
+        else:
+            self.last_call_at = time.time()
+            if self.note.startswith("Last call on "):
+                self._set_note("")
+            self._publish()
 
     async def _run_uat(self, index: int, spec: dict) -> str:
         """978 UAT: dump978-fa demodulates the stick and serves raw UAT on a loopback port.

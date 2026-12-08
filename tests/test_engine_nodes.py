@@ -116,6 +116,9 @@ async def test_call_shorter_than_minimum_discarded(tmp_path):
     sup = supervisor(make_config(tmp_path, bin_dirs=[bins], min_call_seconds=0.5), calls)
     await sup.apply({"SER1": spec()})
     await asyncio.sleep(1.0)
+    worker = sup.workers["SER1"]
+    # A blip shorter than min_call_seconds isn't a call: no ON AIR, no last activity.
+    assert not worker.in_call and worker.last_call_at is None
     await sup.shutdown()
     assert calls == []
 
