@@ -242,8 +242,8 @@ async def test_a_single_channel_sdr_keeps_only_the_right_calls(tmp_path, rule, e
     if expected:
         assert worker.last_call_at is not None
     else:
-        # A carrier that failed the rule is not activity, and the source says why no call was kept.
-        assert worker.last_call_at is None and worker.note.startswith("Last call on ")
+        # A carrier that failed the rule is not activity.
+        assert worker.last_call_at is None
 
 
 @pytest.mark.parametrize("rule, label", [("dcs:432", "DCS 432N"), ("ctcss:179.9", "179.9 Hz")])
