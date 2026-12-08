@@ -39,6 +39,12 @@ DCS_CODES = (
     "627", "631", "632", "654", "662", "664", "703", "712", "723", "731", "732", "734", "743", "754",
 )
 DCS_BAUD = 134.4
+# DCS is a 67 Hz square wave under the voice. A low pass below the bit rate keeps its
+# fundamental and first harmonics, and takes out the 100-300 Hz voice that would
+# otherwise flip individual bit samples. Four poles at 100 Hz are enough on a real
+# repeater, where a strong 120 Hz component used to break every codeword.
+DCS_LOWPASS_HZ = 100.0
+DCS_DC_HZ = 5.0  # a carrier or discriminator offset would otherwise bias a bit decision
 GOLAY_POLY = 0xC75  # x^11 + x^10 + x^6 + x^5 + x^4 + x^2 + 1
 
 INPUT_RATE = 16_000
@@ -237,17 +243,60 @@ def _dcs(samples: list[float], rate: float) -> tuple[str, str] | None:
     return ("dcs", code) if count >= DCS_MIN_WORDS else None
 
 
-def _dcs_counts(samples: list[float], rate: float) -> dict[str, int]:
-    """How many whole codewords of each code, at the bit timing that finds the most."""
+def _dcs_filter(samples: list[float], rate: float) -> list[float]:
+    """The sub-audible band with the voice around 100 Hz taken out, for bit slicing.
+
+    The collector already keeps everything under 300 Hz, which is what CTCSS needs but
+    leaves enough voice to flip a point-sampled DCS bit. Two low-pass biquads at 100 Hz
+    keep DCS's 67 Hz fundamental and first harmonics, and the bits are then integrated
+    over a whole bit period rather than read at one instant.
+    """
+    x = [float(v) for v in samples]
+    if not x:
+        return x
+    pole = math.exp(-2 * math.pi * DCS_DC_HZ / rate)
+    last_x = last_y = 0.0
+    for index, value in enumerate(x):
+        y = value - last_x + pole * last_y
+        last_x, last_y = value, y
+        x[index] = y
+    for _ in range(2):
+        b0, b1, b2, a1, a2 = _lowpass(DCS_LOWPASS_HZ, rate)
+        x1 = x2 = y1 = y2 = 0.0
+        out = [0.0] * len(x)
+        for index, value in enumerate(x):
+            y = b0 * value + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2, x1, y2, y1 = x1, value, y1, y
+            out[index] = y
+        x = out
+    return x
+
+
+def _dcs_counts(samples: list[float], rate: float, prepared: bool = False) -> dict[str, int]:
+    """How many whole codewords of each code, at its best bit timing.
+
+    prepared means samples already came from _dcs_filter, as the per-window tone squelch
+    does once for the whole call instead of filtering the same tail again and again.
+    """
+    if not prepared:
+        samples = _dcs_filter(samples, rate)
+    if not samples:
+        return {}
+    mean = sum(samples) / len(samples)
+    if mean:
+        samples = [v - mean for v in samples]
     period = rate / DCS_BAUD
-    best: dict[str, int] = {}
+    merged: dict[str, int] = {}
     for step in range(8):  # where a bit starts is unknown: try eight places in one
-        offset = period * (step + 0.5) / 8
+        start = period * step / 8
         bits = []
-        position = offset + period / 2
-        while position < len(samples):
-            bits.append(1 if samples[int(position)] > 0 else 0)
-            position += period
+        while start + period <= len(samples):
+            low = int(start)
+            high = int(start + period)
+            if high <= low:
+                break
+            bits.append(1 if sum(samples[low:high]) > 0 else 0)
+            start += period
         if len(bits) < 23:
             continue
         counts: dict[str, int] = {}
@@ -258,9 +307,9 @@ def _dcs_counts(samples: list[float], rate: float) -> dict[str, int]:
                 code = DCS_TABLE.get(word)
                 if code:
                     counts[code] = counts.get(code, 0) + 1
-        if sum(counts.values()) > sum(best.values()):
-            best = counts
-    return best
+        for code, count in counts.items():
+            merged[code] = max(merged.get(code, 0), count)
+    return merged
 
 
 # --- tone squelch, as a scanner does it -------------------------------------------------
@@ -304,6 +353,9 @@ def kept_spans(samples: list[float], rate: float, rule: str, length: float | Non
     step, width = int(STEP_SECONDS * rate), int(WINDOW_SECONDS * rate)
     if len(samples) < width // 2 or step < 1:
         return [], None
+    # Filter the DCS band once for the whole call: every window otherwise redoes the
+    # same low pass over the same tail, which is both slower and noisier at its edges.
+    dcs_samples = _dcs_filter(samples, rate) if kind == "dcs" else None
     window = [0.5 - 0.5 * math.cos(2 * math.pi * i / (width - 1)) for i in range(width)]
     tone = float(code) if kind == "ctcss" else 0.0
     neighbours = _neighbours(tone) if kind == "ctcss" else []
@@ -324,7 +376,7 @@ def kept_spans(samples: list[float], rate: float, rule: str, length: float | Non
             present.append(total > 1e-12 and target >= WINDOW_MIN_SHARE * total
                            and target >= WINDOW_MIN_LEAD * max(rivals, default=0.0))
         else:
-            counts = _dcs_counts(chunk, rate)
+            counts = _dcs_counts(dcs_samples[start:start + width], rate, prepared=True)
             wanted = {c: n for c, n in counts.items() if matches(rule, ("dcs", c))}
             present.append(sum(wanted.values()) >= WINDOW_DCS_WORDS)
             for c, n in wanted.items():
@@ -350,4 +402,9 @@ def kept_spans(samples: list[float], rate: float, rule: str, length: float | Non
     if not spans:
         return [], None
     found = ("ctcss", f"{tone:.1f}") if kind == "ctcss" else ("dcs", max(heard, key=heard.get)) if heard else None
+    if kind == "dcs" and found is not None and spans[0][0] <= 1.5 and matches(rule, found):
+        # A DCS encoder can send the code as an opening burst, then voice. A scanner
+        # opens on it and holds while the carrier is up; keeping only the burst would cut
+        # the call to its first second. A code that only appears late is left trimmed.
+        spans = [(spans[0][0], length)]
     return spans, found
