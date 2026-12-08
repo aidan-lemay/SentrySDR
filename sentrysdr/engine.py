@@ -1166,17 +1166,12 @@ class Worker:
         task.add_done_callback(self._saving.discard)
 
     async def _finish(self, writer: CallWriter, target_id: int | None = None) -> None:
-        duration = writer.duration
         try:
             saved = await writer.finish()
         except Exception:
             log.exception("[%s] failed to save call %s", self.serial, writer.id)
             return
         if not saved:
-            if (writer.strict and duration >= self.cfg.min_call_seconds
-                    and (not self.note or self.note.startswith("Last call on "))):
-                self._set_note(f"Last call on {writer.spec.get('target_name')} was dropped: no "
-                               f"{writer.spec['tone_squelch']} in it.")
             return
         # Last activity means a call that was actually saved, not one that passed by.
         if target_id is not None:
@@ -1184,8 +1179,6 @@ class Worker:
             self._sync_call_state()
         else:
             self.last_call_at = time.time()
-            if self.note.startswith("Last call on "):
-                self._set_note("")
             self._publish()
 
     async def _run_uat(self, index: int, spec: dict) -> str:
