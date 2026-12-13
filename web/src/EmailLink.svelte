@@ -5,9 +5,9 @@
   import { api } from './lib.js';
 
   let { route } = $props();
-  const action = route.split('?')[0];
-  const params = new URLSearchParams(route.split('?')[1] ?? '');
-  const body = { u: Number(params.get('u')), t: params.get('t') ?? '' };
+  const action = $derived(route.split('?')[0]);
+  const params = $derived(new URLSearchParams(route.split('?')[1] ?? ''));
+  const body = $derived({ u: Number(params.get('u')), t: params.get('t') ?? '' });
 
   let result = $state('');
   let error = $state('');

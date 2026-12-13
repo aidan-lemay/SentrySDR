@@ -5,7 +5,7 @@
   import { clearAfter } from '../notice.svelte.js';
 
   let { user } = $props();
-  const canEdit = user.permissions.includes('assign');
+  const canEdit = $derived(user.permissions.includes('assign'));
   const blank = () => ({
     id: null, name: '', source_id: '', target_id: '', repeat: 'weekly', days: [], start: '22:00', end: '23:00',
     onceStart: '', onceEnd: '', onEnd: 'return', enabled: true, mode: 'takeover',

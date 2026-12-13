@@ -36,7 +36,7 @@
   // Anything typed, ticked or linked that isn't the default view: Clear then shows.
   const filtered = $derived(!!(sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter || search || start || end || protectedOnly || importantOnly || order !== 'desc'));
   let generation = 0;
-  let loadFailed = false;
+  let loadFailed = $state(false);
 
   async function load() {
     const params = new URLSearchParams({ limit: PAGE, offset });
@@ -278,7 +278,7 @@
       </div>
     </div>
   {:else}
-    {#if loaded}<p class="pad dim">No recordings found.</p>{/if}
+    {#if loaded && !loadFailed}<p class="pad dim">No recordings found.</p>{/if}
   {/each}
 </div>
 

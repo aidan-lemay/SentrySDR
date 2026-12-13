@@ -278,6 +278,10 @@ audio { width: 100%; }
 .tuner-pane .field { display: block; margin: .4rem 0; }
 .tuner-pane .field > span:first-child { display: block; text-align: left; width: auto; margin-bottom: .15rem; }
 .tuner-pane .form-buttons { margin-left: 0; padding-left: 0; }
+@media (max-width: 760px) {
+  .tuner-body { grid-template-columns: 1fr; grid-template-rows: minmax(14rem, 1.2fr) minmax(14rem, 1fr); }
+  .tuner-plots { border-right: 0; border-bottom: 1px solid var(--rule); }
+}
 .tuner-pane .keyword-row { flex-wrap: wrap; }
 .tuner-grid { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: .45rem .5rem; align-items: center; }
 .tuner-grid > label, .tuner-grid > span { font-size: .875rem; }

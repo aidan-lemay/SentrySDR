@@ -1,13 +1,13 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import QRCode from 'qrcode';
   import { api, arrangeSources, formatTime, layoutOf } from '../lib.js';
   import Notice from '../Notice.svelte';
   import { clearAfter } from '../notice.svelte.js';
 
   let { user, onChange, forced = false } = $props();
-  let name = $state(user.name);
-  let email = $state(user.email);
+  let name = $state(untrack(() => user.name));
+  let email = $state(untrack(() => user.email));
   let emailPassword = $state('');
   let current = $state('');
   let next = $state('');

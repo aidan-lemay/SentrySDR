@@ -38,8 +38,8 @@
   }
 
   const can = (permission) => user.permissions.includes(permission);
-  const isAdmin = user.role === 'admin';
-  const canAssign = isAdmin || user.permissions.includes('assign');
+  const isAdmin = $derived(user.role === 'admin');
+  const canAssign = $derived(isAdmin || user.permissions.includes('assign'));
   const MODE_LABELS = { adsb: 'ADS-B', rtltcp: 'rtl_tcp', tuner: 'Tuner' };
   // A peer source is fed from another master over a peer link; this master never commands it.
   const isPeer = (source) => !!source.is_peer;
@@ -297,7 +297,7 @@
 <NowPlaying {player} />
 {#if error}<div class="err" role="alert">{error}</div>{/if}
 
-{#if loaded && !sources.length}
+{#if loaded && !sources.length && !error}
   <div class="msg">
     No sources are set up yet.
     {#if isAdmin}Add one under <a href="#/admin">Admin</a>.{:else}Ask an administrator to add one.{/if}
