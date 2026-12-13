@@ -376,7 +376,6 @@
               <div>
                 {#if source.in_call}<span class="st-air">ON AIR</span><br />{/if}
                 <span class={stateClass(source.state)}>{STATE_LABELS[source.state] ?? source.state}</span>
-                {#if source.heard}<br /><span class="small" title="Last frame the digital decoder read, even without a call">{source.heard}</span>{/if}
                 {#if source.locked}<br /><span class="st-warn">Locked</span>{/if}
                 {#if source.error}<br /><span class="st-bad small wrap-any">{source.error}</span>{/if}
                 {#if source.note}<br /><span class="st-warn small">{source.note}</span>{/if}
