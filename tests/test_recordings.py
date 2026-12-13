@@ -37,6 +37,23 @@ def add_recording(ctx, tone=None, tone_outs=None, target_id=None):
         return recording.id
 
 
+def test_data_only_entry_has_no_audio_or_uploads(admin, ctx):
+    started = time.time()
+    meta = {"serial": "SER1", "source_id": None, "source_name": "P25", "target_id": None,
+            "target_name": "Control", "recorder_name": "r", "frequency_hz": 452_075_000,
+            "modulation": "p25p1", "at": started,
+            "note": "Network Status Broadcast · WACN [BB800] SYSID [280] Site [004]"}
+    assert ctx.store_data_event(meta, "node")
+    assert not ctx.store_data_event(meta, "node")  # the same status repeats
+    rows = admin.get("/api/recordings", params={"data_only": "true"}).json()
+    assert rows["total"] == 1
+    call = rows["items"][0]
+    assert call["data_only"] is True and call["data_note"].startswith("Network Status Broadcast")
+    assert call["uploads"] == [] and call["size_bytes"] == 0
+    assert admin.get("/api/recordings", params={"data_only": "false"}).json()["total"] == 0
+    assert admin.get(f"/api/recordings/{call['id']}/audio").status_code == 404
+
+
 def test_filter_by_exact_tone(admin, ctx, tmp_path):
     first = store_call(ctx, tmp_path, tone="179.9 Hz")
     store_call(ctx, tmp_path, tone="DCS 023N")

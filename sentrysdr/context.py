@@ -108,6 +108,8 @@ NODE_OFFLINE_WARN_SECONDS = 300
 CLOCK_SKEW_WARN_SECONDS = 5
 DISK_WARN_BYTES = 2_000_000_000
 DISK_WARN_FRACTION = 0.05
+DATA_DEDUPE_SECONDS = 30  # a status broadcast repeats; one row per distinct message is enough
+DATA_LIMIT_PER_MINUTE = 120  # a busy control channel still can't fill the recordings table
 
 
 def setup_logging(cfg: Config) -> None:
@@ -164,6 +166,8 @@ class Context:
         self._receivers: tuple[float, dict] = (0.0, {})  # (when read, {(node, serial): (source id, lat, lon)})
         self.tracks: dict[str, dict[str, dict]] = {"adsb": {}, "ais": {}}
         self._tracks_lock = threading.Lock()  # update_tracks runs on the loop, the readers on threadpool threads
+        self._data_seen: dict[tuple[str, str, int | None, str], float] = {}
+        self._data_lock = threading.Lock()
         self._station_id: str | None = None  # cached airframes_station_id, read per message by the ingest thread
         self.live = LiveHub(cfg, self._live_demand)
         self.node_links: dict[int, object] = {}
@@ -766,6 +770,54 @@ class Context:
             session.commit()
         return True
 
+    def ingest_data_event(self, serial: str, spec: dict, event: dict) -> bool:
+        """A decoded data message from this server's own decoder."""
+        return self.store_data_event({
+            "serial": serial, "source_id": spec.get("source_id"),
+            "source_name": spec.get("source_name", ""), "target_id": spec.get("target_id"),
+            "target_name": spec.get("target_name", ""), "recorder_name": spec.get("recorder_name", ""),
+            "frequency_hz": spec.get("frequency_hz", 0), "modulation": spec.get("modulation", ""),
+            "at": event.get("at"), "note": event.get("text", ""),
+        }, self.cfg.node_name)
+
+    def store_data_event(self, meta: dict, node_name: str) -> bool:
+        """A data-only entry in Recordings: no audio, no uploads, deduplicated while it repeats."""
+        try:
+            at = float(meta["at"])
+            note = str(meta.get("note") or "").strip()[:500]
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not note or not math.isfinite(at) or at <= 0:
+            return False
+        serial = str(meta.get("serial") or "")[:64]
+        target_id = meta.get("target_id")
+        target_id = int(target_id) if target_id is not None else None
+        key = (node_name, serial, target_id, note)
+        now = time.time()
+        with self._data_lock:
+            if now - self._data_seen.get(key, 0) < DATA_DEDUPE_SECONDS:
+                return False
+            self._data_seen[key] = now
+            if len(self._data_seen) > 2000:
+                cutoff = now - 300
+                self._data_seen = {k: t for k, t in self._data_seen.items() if t >= cutoff}
+        limit = f"data:{node_name}:{serial}:{target_id}"
+        if self.limiter.blocked(limit, DATA_LIMIT_PER_MINUTE, 60):
+            return False
+        self.limiter.hit(limit, 60)
+        with self.db() as session:
+            session.add(Recording(
+                id=str(uuid.uuid4()), node_name=node_name[:120], serial=serial,
+                source_id=meta.get("source_id"), source_name=str(meta.get("source_name") or "")[:120],
+                target_id=target_id, target_name=str(meta.get("target_name") or "")[:120],
+                recorder_name=str(meta.get("recorder_name") or "")[:120],
+                frequency_hz=int(meta.get("frequency_hz") or 0), modulation=str(meta.get("modulation") or "")[:12],
+                started_at=at, ended_at=at, duration=0.0, rel_path="", size_bytes=0,
+                data_only=True, data_note=note,
+            ))
+            session.commit()
+        return True
+
     @staticmethod
     def _heard_on_another_sdr(session, recording: Recording) -> bool:
         """True if a different SDR on the same target already has an overlapping call."""
@@ -822,6 +874,11 @@ class Context:
             for connector in self.peer_connectors:
                 connector.on_tracks(kind, serial, data)
 
+        def data(serial, spec, event):
+            self.ingest_data_event(serial, spec, event)
+            for connector in self.peer_connectors:
+                connector.on_data(serial, spec, event)
+
         def status(serial, data):
             self.set_status(node_id, serial, data)
             for connector in self.peer_connectors:
@@ -831,6 +888,7 @@ class Context:
             self.cfg, call_sink, pcm=pcm, tracks=tracks, status=status,
             enumerate_fn=self.enumerate,
             tuner_out=lambda serial, kind, data: self.tuners.from_node(node_id, serial, kind, data),
+            data_sink=data,
         )
         for coroutine in (self._scheduler_loop, self._upload_loop, self._transcript_loop, self._retention_loop, self._email_loop,
                           self.tuners.run):

@@ -230,6 +230,9 @@
     <div class="call" class:important={call.important || call.matches.length}>
       <div>{#if call.target_id}<a class="filter-link" href={`#/recordings?target_id=${call.target_id}`}><strong>{call.target_name || 'Unknown target'}</strong></a>{:else}<strong>{call.target_name || 'Unknown target'}</strong>{/if} <span class="mono small nowrap">{formatMHz(call.frequency_hz)}</span></div>
       <div class="small">{formatTime(call.started_at)}, {formatDuration(call.duration)}, {formatSize(call.size_bytes)}</div>
+      {#if call.data_only && call.data_note}
+        <div class="small data-note"><strong>Data:</strong> {call.data_note}</div>
+      {/if}
       <div class="small dim">
         {call.source_name} on {call.node_name}{#if call.tone || call.tone_outs?.length} · {/if}
         {#if call.tone}<a class="mono small tone-chip" href={`#/recordings?tone=${encodeURIComponent(call.tone)}`} title="Show only calls with this tone">{call.tone}</a>{/if}
@@ -241,8 +244,9 @@
           {#if call.important}{call.matches.length ? ' · ' : ''}<span class="st-bad">Important{call.important_by ? `, marked by ${call.important_by}` : ''}</span>{/if}
         </div>
       {/if}
-      {#if call.protected || call.uploads.length}
+      {#if call.data_only || call.protected || call.uploads.length}
         <div class="small flags">
+          {#if call.data_only}<span class="st-warn">Data only - no voice</span>{/if}
           {#if call.protected}<span class="st-ok">Protected</span>{/if}
           {#each call.uploads as upload}
             <span class={uploadClass(upload.status)} title={upload.detail || null}>{UPLOAD_LABEL[upload.destination]}: {upload.detail?.startsWith('Skipped') ? 'skipped' : upload.status}</span>
@@ -250,16 +254,18 @@
           {/each}
         </div>
       {/if}
-      <!-- svelte-ignore a11y_media_has_caption -->
-      <audio src={`api/recordings/${call.id}/audio`} controls preload="none"></audio>
+      {#if !call.data_only}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <audio src={`api/recordings/${call.id}/audio`} controls preload="metadata"></audio>
+      {/if}
       {#if call.transcript}
         <div class="transcript">{call.transcript}</div>
       {:else if requested[call.id]}
         <p class="small dim">Transcript requested. It will appear here once ClearCut has finished.</p>
       {/if}
       <div class="buttons">
-        {#if can('download')}<a class="button" href={`api/recordings/${call.id}/download`} download>Download</a>{/if}
-        {#if can('transcribe') && uploadedToClearcut(call) && !call.transcript && !requested[call.id]}
+        {#if !call.data_only && can('download')}<a class="button" href={`api/recordings/${call.id}/download`} download>Download</a>{/if}
+        {#if !call.data_only && can('transcribe') && uploadedToClearcut(call) && !call.transcript && !requested[call.id]}
           <button disabled={transcribing[call.id]} onclick={() => requestTranscript(call)}>{transcribing[call.id] ? 'Requesting...' : 'Get transcript'}</button>
         {/if}
         {#if can('protect')}

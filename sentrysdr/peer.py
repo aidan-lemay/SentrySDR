@@ -84,6 +84,15 @@ class PeerConnector:
         if serial in self.live_on:
             self._send(encode_live_frame(serial, rate, pcm))
 
+    def on_data(self, serial: str, spec: dict, event: dict) -> None:
+        """A decoded data message, for the receiver's recordings list."""
+        if serial not in self.shares or not self.grants["calls"]:
+            return
+        self._send(json.dumps({"t": "data", "serial": serial, "data": {
+            **event, "target_id": spec.get("target_id"), "target_name": spec.get("target_name"),
+            "frequency_hz": spec.get("frequency_hz"), "modulation": spec.get("modulation"),
+        }}))
+
     async def spool_call(self, meta: dict, path: Path) -> None:
         """A finished call, copied into the spool for A while the link is down or busy."""
         if not self.grants["calls"] or meta.get("serial") not in self.shares:

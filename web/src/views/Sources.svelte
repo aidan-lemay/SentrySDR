@@ -260,7 +260,7 @@
 
   async function loadRecent(id) {
     const since = resetAt[id];
-    const reply = await api(`recordings?source_id=${id}&limit=5${since ? `&start=${since}` : ''}`);
+    const reply = await api(`recordings?source_id=${id}&limit=5&data_only=false${since ? `&start=${since}` : ''}`);
     if (callsOpen[id]) recent[id] = reply.items;  // unless it was closed meanwhile
     if (autoplaying[id]) player.offer(reply.items);
   }

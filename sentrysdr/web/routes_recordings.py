@@ -38,6 +38,7 @@ def _view(recording: Recording, uploads: list[UploadJob] | None = None, words: l
         "size_bytes": recording.size_bytes, "protected": recording.protected,
         "transcript": recording.transcript, "tone": recording.tone,
         "tone_outs": [{**page, "label": toneouts.describe(page)} for page in recording.tone_outs or []],
+        "data_only": bool(recording.data_only), "data_note": recording.data_note,
         "clearcut_system": recording.clearcut_system,
         "uploads": [{"destination": u.destination, "status": u.status, "detail": u.last_error} for u in uploads or []],
     }
@@ -51,6 +52,7 @@ def list_recordings(
     targets: str | None = Query(default=None, max_length=600, pattern=r"^\d+(,\d+){0,49}$"),
     tone: str | None = Query(default=None, max_length=16),
     tone_out: int | None = None,  # a page from the Tone-outs table, matched inside the stored JSON
+    data_only: bool | None = None,  # None: both; False: voice calls only, as Scanner asks
     ended_after: float | None = None,  # for players: calls finished since then, oldest first
     important: bool = False,  # marked important, or matching this user's keywords
     call: str | None = Query(default=None, max_length=36, pattern=r"^[0-9a-f-]{36}$"),  # one call, as linked from an alert email
@@ -67,6 +69,7 @@ def list_recordings(
         conditions.append(or_(
             Recording.target_name.like(pattern, escape="\\"), Recording.source_name.like(pattern, escape="\\"),
             Recording.recorder_name.like(pattern, escape="\\"), Recording.transcript.like(pattern, escape="\\"),
+            Recording.data_note.like(pattern, escape="\\"),
         ))
     if call:
         conditions.append(Recording.id == call)
@@ -91,6 +94,9 @@ def list_recordings(
             cast(Recording.tone_outs, String).like(f'%"id": {tone_out},%'),
             cast(Recording.tone_outs, String).like(f'%"id": {tone_out}}}%'),
         ))
+    if data_only is not None:
+        conditions.append(Recording.data_only.is_(True) if data_only else or_(
+            Recording.data_only.is_(False), Recording.data_only.is_(None)))
     if ended_after is not None:
         conditions.append(Recording.ended_at > ended_after)
     if ended_after is not None:

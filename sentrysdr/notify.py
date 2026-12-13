@@ -172,7 +172,7 @@ def find_matches(ctx, session, user: User, perms: set[str], since: float) -> lis
             conditions.append(and_(Recording.tone_outs.is_not(None), Recording.ended_at > since))
         if conditions:
             for r in session.scalars(select(Recording).where(or_(*conditions)).order_by(Recording.started_at).limit(200)):
-                if ("call", r.id) in sent:
+                if ("call", r.id) in sent or r.data_only:
                     continue
                 matched = keywords.matches(call_words, r.transcript)
                 why = [f'"{w}"' for w in matched]
