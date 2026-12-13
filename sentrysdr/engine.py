@@ -598,7 +598,6 @@ class Worker:
         self.level_watch: dict[int, list[float]] = {}  # multi-channel channels being measured: their levels, as they come
         self.load: float | None = None  # multi-channel: processing time over radio time, smoothed
         self._saving: set[asyncio.Task] = set()  # finished calls being encoded and stored
-        self.note_at: float | None = None
         # Serializes every stop→start pair, so apply, restart and a measurement resume can't
         # create two concurrent _run tasks for one serial.
         self._lifecycle = asyncio.Lock()
@@ -617,7 +616,6 @@ class Worker:
             "note": self.note,
             "feeds": self.feed_status,
             "rtl_tcp": self.rtl_tcp,
-            "note_at": self.note_at,
             "recorder_id": self.spec["recorder_id"] if self.spec else None,
             "target_id": self.spec["target_id"] if self.spec else None,
             "channels": {key: dict(value) for key, value in self.channel_status.items()},  # a copy: it changes as calls do
@@ -697,22 +695,27 @@ class Worker:
             raise MeasureError("This SDR is busy with another measurement. Try again in a moment.")
         self.measuring = True
         try:
-            await self.stop()  # saves a call in progress
-            self.in_call, self.call_started = False, None
-            self._publish(state, "")
-            async with self.sup.starting():
-                devices = await asyncio.to_thread(self.sup.enumerate)
-            index = sdr.index_for_serial(self.serial, devices)
-            if index is None:
-                raise MeasureError("This SDR isn't connected, or its serial is duplicated.")
-            yield index
+            # Hold the lifecycle lock for the whole pause. apply() and restart() either
+            # see measuring and defer, or wait here; neither can start a second _run task.
+            async with self._lifecycle:
+                try:
+                    await self.stop()  # saves a call in progress
+                    self.in_call, self.call_started = False, None
+                    self._publish(state, "")
+                    async with self.sup.starting():
+                        devices = await asyncio.to_thread(self.sup.enumerate)
+                    index = sdr.index_for_serial(self.serial, devices)
+                    if index is None:
+                        raise MeasureError("This SDR isn't connected, or its serial is duplicated.")
+                    yield index
+                finally:
+                    self.measuring = False  # before releasing the lock, so a waiting apply restarts the new spec
+                    if self.spec is not None:
+                        self.task = asyncio.create_task(self._run(self.spec), name=f"sdr-{self.serial}")
+                    else:
+                        self._publish("idle", "")
         finally:
             self.measuring = False
-            async with self._lifecycle:
-                if self.spec is not None:
-                    self.task = asyncio.create_task(self._run(self.spec), name=f"sdr-{self.serial}")
-                else:
-                    self._publish("idle", "")
 
     async def measure(self, frequency_hz: int, modulation: str, gain_db: float | None, ppm: int) -> dict:
         """Read the noise level. A running multi-channel channel is read live; otherwise pause, read, resume."""
@@ -809,7 +812,7 @@ class Worker:
         self._reset_seen.set()
 
     def _set_note(self, text: str) -> None:
-        self.note, self.note_at = text, (time.time() if text else None)
+        self.note = text
         self._publish()
 
     async def _wait_until_unplugged(self) -> None:
