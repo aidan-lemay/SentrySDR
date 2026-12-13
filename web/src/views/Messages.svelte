@@ -4,7 +4,7 @@
   import Pager from '../Pager.svelte';
 
   let { route, user } = $props();
-  const canMark = user.permissions.includes('protect');
+  const canMark = $derived(user.permissions.includes('protect'));
   const PAGE = 50;
 
   let items = $state([]);
@@ -20,6 +20,7 @@
   let sources = $state([]);  // every SDR messages have come from
   let error = $state('');
   let loaded = $state(false);
+  let loadFailed = $state(false);
 
   const tailFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('tail'));
   const idFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('id'));  // from an alert email
@@ -53,8 +54,12 @@
       items = reply.items;
       total = reply.total;
       error = '';
+      loadFailed = false;
     } catch (failure) {
-      if (mine === generation) error = failure.message;
+      if (mine === generation) {
+        error = failure.message;
+        loadFailed = true;
+      }
     } finally {
       loaded = true;
     }
@@ -209,7 +214,7 @@
       {/if}
     </div>
   {:else}
-    {#if loaded}<p class="pad dim">No messages found. Assign an ACARS target to an SDR on the Sources page.</p>{/if}
+    {#if loaded && !loadFailed}<p class="pad dim">No messages found. Assign an ACARS target to an SDR on the Sources page.</p>{/if}
   {/each}
 </div>
 

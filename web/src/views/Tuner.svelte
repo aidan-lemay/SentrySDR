@@ -35,6 +35,7 @@
   let tuners = $state(null);
   let listError = $state('');
   async function loadTuners() {
+    if (document.hidden) return;
     try {
       tuners = await api('tuners');
       listError = '';

@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   let { user } = $props();
-  const isAdmin = user.role === 'admin';
+  const isAdmin = $derived(user.role === 'admin');
   import { ADSB_AGGREGATORS, AIS_SERVICES, api, CTCSS_TONES, DCS_CODES, feedLabel, formatMHz, MODULATIONS } from '../lib.js';
   import Notice from '../Notice.svelte';
   import { clearAfter } from '../notice.svelte.js';
