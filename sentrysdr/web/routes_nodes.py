@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import math
+import shutil
 import tempfile
 import time
 import uuid
@@ -33,6 +34,9 @@ ENROLL_TOKEN_SECONDS = 86400
 ENROLL_LIMIT = 10
 ENROLL_WINDOW = 3600
 MAX_CALL_BYTES = 256 * 1024 * 1024
+CALL_UPLOAD_LIMIT = 20  # calls per node per minute
+CALL_UPLOAD_WINDOW = 60
+CALL_UPLOAD_RESERVE_BYTES = 1024 ** 3  # leave at least this much disk free
 MAX_FRAME_SERIAL = 64
 
 
@@ -214,9 +218,13 @@ def clean_meta(raw: dict, node: Node, db) -> dict:
         raise HTTPException(403, "That serial doesn't belong to this node")
     source = db.scalar(select(Source).where(Source.node_id == node.id, Source.serial == serial))
     meta["source_id"] = source.id if source else None
-    # An enrolled node is trusted to name a target; a revoked key can't reach here.
-    if meta["target_id"] is not None and db.get(Target, meta["target_id"]) is None:
-        meta["target_id"] = None
+    if meta["target_id"] is not None:
+        # A node may only attribute a call to a target assigned to its own source.
+        # Without this, a compromised slave could borrow another target's upload
+        # credentials and feed identity by naming its id.
+        if source is None or db.scalar(select(Recorder.id).where(
+                Recorder.source_id == source.id, Recorder.target_id == meta["target_id"])) is None:
+            raise HTTPException(403, "That target isn't assigned to this source")
     if node.is_peer:
         # A peer's target ids mean something only on the peer, and must never name one of
         # ours by accident. Identity is rewritten in store_call from our adoption, or
@@ -240,6 +248,12 @@ async def receive_call(
     node = _authenticate(ctx, db, authorization)
     if node.is_peer and not (node.grants or {}).get("calls"):
         raise HTTPException(403, "Calls aren't granted to this peer")
+    key = f"node-call:{node.id}"
+    if ctx.limiter.blocked(key, CALL_UPLOAD_LIMIT, CALL_UPLOAD_WINDOW):
+        raise HTTPException(429, "Too many calls from this node. Try again shortly.")
+    ctx.limiter.hit(key, CALL_UPLOAD_WINDOW)
+    if shutil.disk_usage(ctx.cfg.recordings_dir).free <= CALL_UPLOAD_RESERVE_BYTES:
+        raise HTTPException(507, "Not enough free disk space for another call")
     try:
         clean = clean_meta(json.loads(meta), node, db)
     except ValueError as exc:
@@ -255,6 +269,8 @@ async def receive_call(
                 await asyncio.to_thread(handle.write, chunk)  # 256 MB of writes mustn't stall the loop
         if not _looks_like_mp3(path):
             raise HTTPException(422, "Audio is not MP3")
+        if shutil.disk_usage(ctx.cfg.recordings_dir).free <= CALL_UPLOAD_RESERVE_BYTES:
+            raise HTTPException(507, "Not enough free disk space for another call")
         created = await asyncio.to_thread(ctx.store_call, clean, path, node.name)
     return {"stored": created, "id": clean["id"]}
 

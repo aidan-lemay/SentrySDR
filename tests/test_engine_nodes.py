@@ -701,6 +701,23 @@ def test_call_upload_validation(ctx, app):
     assert upload(client, key, "not json").status_code == 422
 
 
+def test_call_upload_target_must_belong_to_that_source(ctx, app):
+    key = fake_node(ctx)
+    client = client_for(app)
+    with ctx.db() as session:
+        node = session.query(Node).filter_by(name="n").one()
+        source = Source(node_id=node.id, serial="FIELD1", name="Field")
+        target = Target(name="Borrowed", frequency_hz=155_000_000)
+        session.add_all([source, target])
+        session.commit()
+        source_id, target_id = source.id, target.id
+    assert upload(client, key, call_meta(target_id=target_id, source_id=source_id)).status_code == 403
+    with ctx.db() as session:
+        session.add(Recorder(name="Field", source_id=source_id, target_id=target_id))
+        session.commit()
+    assert upload(client, key, call_meta(target_id=target_id, source_id=source_id)).status_code == 200
+
+
 def test_call_upload_is_idempotent(ctx, app):
     key = fake_node(ctx)
     client = client_for(app)
