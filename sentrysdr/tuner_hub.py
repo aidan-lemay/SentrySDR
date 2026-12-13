@@ -32,6 +32,7 @@ log = logging.getLogger("sentrysdr.tuner")
 SAMPLE_RATES = (250_000, 1_024_000, 1_536_000, 1_800_000, 2_048_000, 2_400_000)
 MODES = ("nfm", "am", "wfm", "wfm_stereo", "usb", "lsb", "cw")
 MAX_VIEWERS = 8
+MAX_VIEWERS_PER_USER = 2  # across rooms: one person can't take every slot on every tuner
 QUEUE_SIZE = 96  # frames waiting for one browser; past this its frames are dropped, not buffered
 # Waterfall rows stop being queued once this many frames are waiting, so on a link too slow for
 # everything the rest of the queue is kept for audio and messages: a missing row is barely seen,
@@ -116,6 +117,9 @@ class TunerHub:
 
     # --- browsers -------------------------------------------------------------------------
     def join(self, key: tuple[int, str], user_id: int, name: str, is_admin: bool, can_own: bool = True) -> Viewer:
+        if sum(1 for other in self.rooms.values() for viewer in other.viewers.values()
+               if viewer.user_id == user_id) >= MAX_VIEWERS_PER_USER:
+            raise TunerError(f"You already have {MAX_VIEWERS_PER_USER} tuners open. Close one first.")
         room = self.rooms.setdefault(key, Room())
         if len(room.viewers) >= MAX_VIEWERS:
             raise TunerError(f"This tuner already has {MAX_VIEWERS} people on it. Try again later.")
