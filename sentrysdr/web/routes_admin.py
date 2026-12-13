@@ -719,6 +719,11 @@ def update_peer_link(link_id: int, body: PeerLinkBody, request: Request,
     if body.enabled is not None:
         link.enabled = body.enabled
     db.commit()
+    if link.node_id is not None and body.enabled is False:
+        # An inbound link is a live socket, not a dialer this server can stop restarting.
+        active = ctx.node_links.get(link.node_id)
+        if active is not None:
+            active.disconnect()
     ctx.restart_peer_links_soon()
     ctx.audit("peer_link.updated", user=admin, ip=ip_of(request), target=link.name)
     return peer_link_view(link)
