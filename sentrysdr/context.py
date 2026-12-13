@@ -287,7 +287,15 @@ class Context:
             return
         if getattr(link, "is_peer", False) and not self.peer_grants.get(int(node_id), {}).get("listen"):
             return  # the peer's hello didn't grant live audio, so we never ask for it
-        link.request_live(serial, on)
+        frequency_hz = None
+        _, mark, channel = serial.partition("#")
+        if mark and channel.isdigit():
+            # A peer's channel ids mean nothing here. Its frequency is the bridge: the
+            # sharer maps it to the same channel on its own SDR.
+            with self.db() as session:
+                target = session.get(Target, int(channel))
+                frequency_hz = target.frequency_hz if target else None
+        link.request_live(serial, on, frequency_hz=frequency_hz)
 
     def update_tracks(self, kind: str, node_id: int, serial: str, data: dict) -> None:
         if kind == "acars":

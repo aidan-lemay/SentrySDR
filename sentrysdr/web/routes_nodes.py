@@ -270,8 +270,11 @@ class NodeLink:
         self._last_desired: str | None = None
         self.outbox: asyncio.Queue = asyncio.Queue(256)
 
-    def request_live(self, serial: str, on: bool) -> bool:
-        return self._queue({"t": "live", "serial": serial, "on": on})
+    def request_live(self, serial: str, on: bool, frequency_hz: int | None = None) -> bool:
+        message = {"t": "live", "serial": serial, "on": on}
+        if frequency_hz is not None:
+            message["frequency_hz"] = frequency_hz
+        return self._queue(message)
 
     def request_measure(self, request_id: str, serial: str, request: dict) -> bool:
         return self._queue({"t": "measure", "id": request_id, "serial": serial, **request})
@@ -549,6 +552,11 @@ async def agent_socket(websocket: WebSocket):
             await websocket.close(code=4401)
             return
         is_peer, node_id = node.is_peer, node.id
+        if is_peer:
+            link = db.scalar(select(PeerLink).where(PeerLink.node_id == node.id))
+            if link is None or not link.enabled:
+                await websocket.close(code=4403)
+                return
     if is_peer:
         await _peer_socket(ctx, node_id, websocket)
         return
@@ -578,9 +586,9 @@ async def agent_socket(websocket: WebSocket):
         ctx.kick()
         # A listener may already be waiting (for example, after a reconnect).
         for key in ctx.live.active_keys():
-            owner, _, serial = key.partition(":")
+            owner, _, _serial = key.partition(":")
             if owner == str(node_id):
-                link.request_live(serial, True)
+                ctx._live_demand(key, True)
         last_seen_written = time.monotonic()
         while True:
             packet = await websocket.receive()
@@ -658,9 +666,9 @@ async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
         ctx.kick()
         # A listener may already be waiting (for example, after a reconnect).
         for key in ctx.live.active_keys():
-            owner, _, serial = key.partition(":")
+            owner, _, _serial = key.partition(":")
             if owner == str(node_id):
-                link.request_live(serial, True)
+                ctx._live_demand(key, True)
         last_seen_written = time.monotonic()
         refused = {"tracks": False, "live": False}
         while True:

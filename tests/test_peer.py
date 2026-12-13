@@ -16,6 +16,7 @@ from sentrysdr.context import Context
 from sentrysdr.models import Node, PeerLink, Recording
 from sentrysdr.peer import PeerConnector
 from sentrysdr.slave import encode_live_frame
+from sentrysdr.web.routes_nodes import decode_live_frame
 
 from .conftest import ADMIN_EMAIL, add_user, client_for, make_config
 from .test_engine_nodes import free_port, start_master, wait_for
@@ -458,6 +459,28 @@ async def test_connector_backs_off_while_the_peer_is_down(tmp_path, monkeypatch)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_connector_maps_a_receivers_channel_by_frequency(tmp_path):
+    cfg = make_config(tmp_path / "peer-channel", serials=["SER1"])
+    ctx = Context(cfg, enumerate_fn=lambda: [])
+    with ctx.db() as session:
+        row = PeerLink(name="friend", url="http://127.0.0.1:9", key="k", shares=["SER1"],
+                       grants=dict(GRANTS), enabled=True)
+        session.add(row)
+        session.commit()
+    from types import SimpleNamespace
+    ctx.supervisor = SimpleNamespace(workers={"SER1": SimpleNamespace(
+        spec={"multi": [{"frequency_hz": 154_430_000, "target_id": 7}]})})
+    connector = PeerConnector(ctx, row)
+    connector.outgoing = asyncio.Queue(4)
+    await connector.handle_message({"t": "live", "serial": "SER1#99", "on": True, "frequency_hz": 154_430_000})
+    assert connector.live_on == {"SER1#7"} and connector.live_names == {"SER1#7": "SER1#99"}
+    connector.on_pcm("SER1#7", b"\x10\x00" * 320, 16_000)
+    decoded = decode_live_frame(connector.outgoing.get_nowait())
+    assert decoded[0] == "SER1#99"
+    await connector.handle_message({"t": "live", "serial": "SER1#99", "on": False})
+    assert connector.live_on == set() and connector.live_names == {}
 
 
 def test_connector_ignores_commands_a_peer_sends(tmp_path):
