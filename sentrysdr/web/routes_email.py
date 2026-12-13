@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from .. import notify, security
 from ..acars import normalize_tail
 from ..models import EmailLog, Target, ToneOut, User, UserWatch
-from .deps import require, admin_user, ctx_of, current_user, effective_permissions, get_db, ip_of
+from .deps import email_banned, require, admin_user, ctx_of, current_user, effective_permissions, get_db, ip_of
 
 router = APIRouter(prefix="/api")
 
@@ -119,6 +119,8 @@ def confirm_email(body: LinkBody, request: Request, db=Depends(get_db)):
     ctx = ctx_of(request)
     _link_limit(ctx, request)
     user = db.get(User, body.u)
+    if user is not None and email_banned(ctx, user.email):
+        raise HTTPException(400, "This address can't receive alerts.")
     valid = (user is not None and user.email_confirm_hash and (user.email_confirm_expires or 0) > time.time()
              and user.email_confirm_address == user.email
              and hmac.compare_digest(user.email_confirm_hash, security.hash_token(body.t)))
