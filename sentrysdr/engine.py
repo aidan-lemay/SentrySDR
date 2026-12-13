@@ -30,6 +30,9 @@ log = logging.getLogger("sentrysdr.engine")
 READ_SIZE = 4096
 HEARD_MAX = 300  # the status line's share of a source row
 HEARD_PUBLISH_SECONDS = 1.0  # dsd-fme prints a sync every ~180 ms; the browser needs far fewer
+DATA_EVENT_MAX = 500  # one decoded data message's text
+DATA_HEADERS = ("Network Status Broadcast", "RFSS Status Broadcast", "Adjacent Status Broadcast",
+                "Synchronization Broadcast", "System Information", "Identifier Update", "MFID")
 RESTART_MIN = 2.0
 RESTART_MAX = 60.0
 PRESENCE_SECONDS = 3.0  # how often a running SDR checks its stick is still plugged in
@@ -271,6 +274,25 @@ class DecoderHeard:
         self._detail_text = ""
         self._clock = ""
         self._detail = 0
+        self._packet: list[str] = []
+        self._packet_at = 0.0
+        self._events: list[dict] = []
+        self._sync_at = 0.0
+        self._sync_base = ""
+        self._sync_has_detail = False
+        self._fallback_at = 0.0
+
+    def _flush_packet(self) -> None:
+        if not self._packet:
+            return
+        text = " · ".join(self._packet)[:DATA_EVENT_MAX]
+        kind = self._packet[0].split(" - ", 1)[0].split(" TSBK", 1)[0][:80]
+        self._events.append({"at": self._packet_at or time.time(), "kind": kind, "text": text})
+        self._packet = []
+
+    def take_events(self) -> list[dict]:
+        events, self._events = self._events, []
+        return events
 
     def _compose(self) -> str:
         return " · ".join(part for part in (self._base, self._detail_text, self._clock) if part)[:HEARD_MAX]
@@ -282,12 +304,36 @@ class DecoderHeard:
         if not text or text.startswith(("Sync: no sync", "Total ", "Exiting.")):
             return False
         if text.startswith("Sync:"):
-            self.at = time.time()
-            self._base = _heard_summary(text)
+            self._flush_packet()
+            now = time.time()
+            # A control channel that never prints a decoded message still has its site
+            # and system in each sync. Log one of those every 30 s so the recordings
+            # list shows the channel is alive; a real message replaces it in that turn.
+            if (self._sync_at and not self._sync_has_detail and now - self._fallback_at >= 30
+                    and any(part in self._sync_base for part in ("WACN", "SYS", "Site"))):
+                self._events.append({"at": self._sync_at, "kind": "Control channel", "text": self._sync_base})
+                self._fallback_at = now
+            self.at = now
+            self._sync_at, self._sync_base, self._sync_has_detail = now, _heard_summary(text), False
+            self._base = self._sync_base
             self._detail = 0
             if not self.note:  # keep the last complete message; a bare sync alone says less
                 self.note = self._compose()
             return True
+        data_header = next((header for header in DATA_HEADERS if text.startswith(header)), None)
+        packet_line = False
+        if data_header is not None:
+            self._flush_packet()
+            self._packet = [text]
+            self._packet_at = time.time()
+            self._sync_has_detail = True
+            packet_line = True
+        elif self._packet and not text.startswith(
+                ("Audio ", "Decoding ", "Enabling ", "Build Version", "MBElib", "CODEC2", "Sync:")):
+            # The lines after a status/TSBK header are its fields, until the next
+            # header or sync. Keep them with the message for the recordings log.
+            self._packet.append(text)
+            packet_line = True
         if self.at is not None and self._detail < 2 and not text.startswith(
                 ("Audio ", "Decoding ", "Enabling ", "Build Version", "MBElib", "CODEC2")):
             if self._detail == 0:
@@ -300,7 +346,7 @@ class DecoderHeard:
                 self._detail = 2
                 self.note = self._compose()
                 return True
-        return False
+        return packet_line
 
 
 def _heard_summary(line: str) -> str:
@@ -453,11 +499,11 @@ class CallWriter:
         self.handle.write(chunk)
         self.bytes += len(chunk)
 
-    async def finish(self) -> None:
+    async def finish(self) -> bool:
         self.handle.close()
         try:
             if self.duration < self.cfg.min_call_seconds:
-                return
+                return False
             trimmed = 0.0
             if self.strict:
                 # The call's whole length: the collector stops at MAX_COLLECT_SECONDS, but a span
@@ -468,7 +514,7 @@ class CallWriter:
                 if self.duration < self.cfg.min_call_seconds:
                     log.info("[%s] call on %s dropped: no %s in it", self.serial, self.spec.get("target_name"),
                              self.spec["tone_squelch"])
-                    return
+                    return False
             else:
                 # 51 Goertzel passes over up to ten minutes of samples: like its siblings, off the loop.
                 tone = await asyncio.to_thread(self.subaudio.identify) if self.subaudio is not None else None
@@ -491,11 +537,11 @@ class CallWriter:
                 log.error("[%s] encoding timed out after 60 s: %s", self.serial, self.spec.get("target_name"))
                 await stop_process(proc)
                 mp3.unlink(missing_ok=True)
-                return
+                return False
             if proc.returncode != 0:
                 log.error("[%s] encoding failed: %s", self.serial, err.decode(errors="replace")[:300])
                 mp3.unlink(missing_ok=True)
-                return
+                return False
             spec = self.spec
             meta = {
                 "id": self.id,
@@ -520,6 +566,7 @@ class CallWriter:
                 meta["pages"] = pages
                 log.info("[%s] tone-out on %s: %s", self.serial, spec.get("target_name"), pages)
             await self.sink(meta, mp3)
+            return True
         finally:
             self.raw_path.unlink(missing_ok=True)
 
@@ -551,7 +598,6 @@ class Worker:
         self.level_watch: dict[int, list[float]] = {}  # multi-channel channels being measured: their levels, as they come
         self.load: float | None = None  # multi-channel: processing time over radio time, smoothed
         self._saving: set[asyncio.Task] = set()  # finished calls being encoded and stored
-        self.note_at: float | None = None
         # Serializes every stop→start pair, so apply, restart and a measurement resume can't
         # create two concurrent _run tasks for one serial.
         self._lifecycle = asyncio.Lock()
@@ -570,7 +616,6 @@ class Worker:
             "note": self.note,
             "feeds": self.feed_status,
             "rtl_tcp": self.rtl_tcp,
-            "note_at": self.note_at,
             "recorder_id": self.spec["recorder_id"] if self.spec else None,
             "target_id": self.spec["target_id"] if self.spec else None,
             "channels": {key: dict(value) for key, value in self.channel_status.items()},  # a copy: it changes as calls do
@@ -585,7 +630,10 @@ class Worker:
         self.sup.status(self.serial, self.snapshot())
 
     def _decoder_line(self, heard: DecoderHeard, line: str) -> None:
-        if not heard.feed(line):
+        fed = heard.feed(line)
+        for event in heard.take_events():
+            self.sup.data(self.serial, self.spec or {}, event)
+        if not fed:
             return
         self.last_heard_at = heard.at
         self.heard = heard.note
@@ -647,22 +695,27 @@ class Worker:
             raise MeasureError("This SDR is busy with another measurement. Try again in a moment.")
         self.measuring = True
         try:
-            await self.stop()  # saves a call in progress
-            self.in_call, self.call_started = False, None
-            self._publish(state, "")
-            async with self.sup.starting():
-                devices = await asyncio.to_thread(self.sup.enumerate)
-            index = sdr.index_for_serial(self.serial, devices)
-            if index is None:
-                raise MeasureError("This SDR isn't connected, or its serial is duplicated.")
-            yield index
+            # Hold the lifecycle lock for the whole pause. apply() and restart() either
+            # see measuring and defer, or wait here; neither can start a second _run task.
+            async with self._lifecycle:
+                try:
+                    await self.stop()  # saves a call in progress
+                    self.in_call, self.call_started = False, None
+                    self._publish(state, "")
+                    async with self.sup.starting():
+                        devices = await asyncio.to_thread(self.sup.enumerate)
+                    index = sdr.index_for_serial(self.serial, devices)
+                    if index is None:
+                        raise MeasureError("This SDR isn't connected, or its serial is duplicated.")
+                    yield index
+                finally:
+                    self.measuring = False  # before releasing the lock, so a waiting apply restarts the new spec
+                    if self.spec is not None:
+                        self.task = asyncio.create_task(self._run(self.spec), name=f"sdr-{self.serial}")
+                    else:
+                        self._publish("idle", "")
         finally:
             self.measuring = False
-            async with self._lifecycle:
-                if self.spec is not None:
-                    self.task = asyncio.create_task(self._run(self.spec), name=f"sdr-{self.serial}")
-                else:
-                    self._publish("idle", "")
 
     async def measure(self, frequency_hz: int, modulation: str, gain_db: float | None, ppm: int) -> dict:
         """Read the noise level. A running multi-channel channel is read live; otherwise pause, read, resume."""
@@ -759,7 +812,7 @@ class Worker:
         self._reset_seen.set()
 
     def _set_note(self, text: str) -> None:
-        self.note, self.note_at = text, (time.time() if text else None)
+        self.note = text
         self._publish()
 
     async def _wait_until_unplugged(self) -> None:
@@ -909,6 +962,7 @@ class Worker:
             )))
             self._publish("listening", "")
             open_since: float | None = None
+            shown = False  # a blip shorter than min_call_seconds is not a call, so don't show ON AIR
             warn_stuck = spec["squelch"] is not None and not digital
 
             while True:
@@ -918,7 +972,7 @@ class Worker:
                     open_since = None
                     if writer:
                         self._save(writer)
-                        writer = None
+                        writer, shown = None, False
                     if self.error:
                         self._publish(error="")
                     continue
@@ -931,14 +985,18 @@ class Worker:
                 live = self.spec or spec
                 if writer is None:
                     writer = CallWriter(cfg, live, self.serial, rate, self.sup.tmp_dir, self.sup.call_sink)
-                    self.in_call, self.call_started = True, writer.started_at
-                    self._publish()
+                    shown = False
                 if writer.subaudio is not None and not digital:
                     writer.subaudio.feed(chunk)  # before the tone filter takes the tone out
                 if not digital:
                     chunk = audio_filter(chunk, spec["modulation"], live.get("tone_filter"), rate)
                 chunk = volume(chunk, live.get("volume_db", 0))
                 writer.write(chunk)
+                if not shown and writer.duration >= cfg.min_call_seconds:
+                    # On air only once the call is long enough to be kept, as a multi-channel does.
+                    shown = True
+                    self.in_call, self.call_started = True, writer.started_at
+                    self._publish()
                 self.sup.pcm(self.serial, chunk, rate)
                 # Measured across max_call_seconds splits, which don't close the squelch.
                 open_since = open_since or time.monotonic()
@@ -946,7 +1004,7 @@ class Worker:
                     self._publish(error=SQUELCH_STUCK_WARNING)
                 if writer.duration >= cfg.max_call_seconds:
                     self._save(writer)  # stuck carriers and continuous mode
-                    writer = None
+                    writer, shown = None, False
             await asyncio.gather(*(p.wait() for p in procs), return_exceptions=True)
             await _drained(*tasks)
             return exit_message("radio process", proc.returncode, tail)
@@ -1122,9 +1180,9 @@ class Worker:
         if not still_open:
             state["open_since"] = None
         if state.get("shown"):
-            self.channel_status.setdefault(str(target_id), {}).update(in_call=False, call_started=None, last_call_at=time.time())
+            self.channel_status.setdefault(str(target_id), {}).update(in_call=False, call_started=None)
             self._sync_call_state()
-        task = asyncio.create_task(self._finish(writer), name=f"save-{writer.id}")
+        task = asyncio.create_task(self._finish(writer, target_id), name=f"save-{writer.id}")
         self._saving.add(task)
         task.add_done_callback(self._saving.discard)
 
@@ -1154,17 +1212,26 @@ class Worker:
         encoded, and a retune or shutdown can't interrupt it halfway: stop() waits.
         """
         self.in_call, self.call_started = False, None
-        self.last_call_at = time.time()
         self._publish()
         task = asyncio.create_task(self._finish(writer), name=f"save-{writer.id}")
         self._saving.add(task)
         task.add_done_callback(self._saving.discard)
 
-    async def _finish(self, writer: CallWriter) -> None:
+    async def _finish(self, writer: CallWriter, target_id: int | None = None) -> None:
         try:
-            await writer.finish()
+            saved = await writer.finish()
         except Exception:
             log.exception("[%s] failed to save call %s", self.serial, writer.id)
+            return
+        if not saved:
+            return
+        # Last activity means a call that was actually saved, not one that passed by.
+        if target_id is not None:
+            self.channel_status.setdefault(str(target_id), {})["last_call_at"] = time.time()
+            self._sync_call_state()
+        else:
+            self.last_call_at = time.time()
+            self._publish()
 
     async def _run_uat(self, index: int, spec: dict) -> str:
         """978 UAT: dump978-fa demodulates the stick and serves raw UAT on a loopback port.
@@ -1435,8 +1502,11 @@ class Supervisor:
     def __init__(self, cfg: Config, call_sink: CallSink, pcm: PcmSink, tracks: TrackSink, status: Status,
                  enumerate_fn: Callable[[], list[str]] = sdr.enumerate_serials,
                  present_fn: Callable[[], set[str] | None] | None = None,
-                 tuner_out: Callable[[str, str, object], None] | None = None):
+                 tuner_out: Callable[[str, str, object], None] | None = None,
+                 data_sink: Callable[[str, dict, dict], None] | None = None):
         self.cfg, self.call_sink, self.pcm, self.tracks, self.status = cfg, call_sink, pcm, tracks, status
+        # A decoded data message: (serial, its running spec, {"at", "kind", "text"}).
+        self.data = data_sink or (lambda *_: None)
         # A web tuner's output: (serial, "frame", bytes) or (serial, "json", dict).
         self.tuner_out = tuner_out or (lambda *_: None)
         self.enumerate = enumerate_fn

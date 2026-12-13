@@ -54,7 +54,8 @@ class PeerConnector:
         self.spool = self.cfg.data_dir / "peer_spool" / str(link.id)
         self.spool.mkdir(parents=True, exist_ok=True)
         self.status: dict[str, dict] = {}
-        self.live_on: set[str] = set()
+        self.live_on: set[str] = set()  # PCM keys: serial, or serial#our_channel
+        self.live_names: dict[str, str] = {}  # our channel PCM key -> the receiver's key
         self.outgoing: asyncio.Queue | None = None
         self.tracks_buffer: deque[str] = deque()
         self.spool_event: asyncio.Event | None = None
@@ -82,7 +83,16 @@ class PeerConnector:
 
     def on_pcm(self, serial: str, pcm: bytes, rate: int) -> None:
         if serial in self.live_on:
-            self._send(encode_live_frame(serial, rate, pcm))
+            self._send(encode_live_frame(self.live_names.get(serial, serial), rate, pcm))
+
+    def on_data(self, serial: str, spec: dict, event: dict) -> None:
+        """A decoded data message, for the receiver's recordings list."""
+        if serial not in self.shares or not self.grants["calls"]:
+            return
+        self._send(json.dumps({"t": "data", "serial": serial, "data": {
+            **event, "target_id": spec.get("target_id"), "target_name": spec.get("target_name"),
+            "frequency_hz": spec.get("frequency_hz"), "modulation": spec.get("modulation"),
+        }}))
 
     async def spool_call(self, meta: dict, path: Path) -> None:
         """A finished call, copied into the spool for A while the link is down or busy."""
@@ -231,7 +241,21 @@ class PeerConnector:
                     task.cancel()
                 self.outgoing = None
                 self.live_on.clear()
+                self.live_names.clear()
                 self.connected = False
+
+    def _live_channel(self, serial: str, frequency_hz) -> str | None:
+        """The PCM key of our channel at the receiver's frequency, if it is running."""
+        try:
+            wanted = int(frequency_hz)
+        except (TypeError, ValueError):
+            return None
+        supervisor = getattr(self.ctx, "supervisor", None)
+        worker = getattr(supervisor, "workers", {}).get(serial) if supervisor is not None else None
+        for channel in ((getattr(worker, "spec", None) or {}).get("multi") or []):
+            if channel.get("frequency_hz") == wanted:
+                return f"{serial}#{channel['target_id']}"
+        return None
 
     async def _flush_tracks(self, send) -> None:
         """Messages buffered while the link was down go out first, in order."""
@@ -248,9 +272,26 @@ class PeerConnector:
             if self.spool_event:  # anything spooled while the link was down can go now
                 self.spool_event.set()
         elif kind == "live":
-            serial = message.get("serial")
-            if serial in self.shares and self.grants["listen"]:
-                (self.live_on.add if message.get("on") else self.live_on.discard)(serial)
+            serial = str(message.get("serial") or "")
+            base, mark, channel = serial.partition("#")
+            if base in self.shares and self.grants["listen"]:
+                if message.get("on"):
+                    if mark:
+                        # The receiver's channel id is not ours. Match its frequency to
+                        # our running channel and remember where to send that PCM.
+                        ours = self._live_channel(base, message.get("frequency_hz"))
+                        if ours is not None:
+                            self.live_on.add(ours)
+                            self.live_names[ours] = serial
+                    else:
+                        self.live_on.add(serial)
+                elif mark:
+                    for ours, theirs in list(self.live_names.items()):
+                        if theirs == serial:
+                            self.live_on.discard(ours)
+                            self.live_names.pop(ours, None)
+                else:
+                    self.live_on.discard(serial)
         elif kind in ("warning", "error"):
             log.warning("peer link %s: %s", self.link_id, message.get("text") or kind)
         elif kind == "revoked":
@@ -288,3 +329,4 @@ class PeerConnector:
         finally:
             self.outgoing = None
             self.live_on.clear()
+            self.live_names.clear()

@@ -214,9 +214,16 @@
     trailLayer = L.layerGroup().addTo(map);
     markerLayer = L.layerGroup().addTo(map);
     refresh();
-    const timer = setInterval(refresh, 3000);
+    const timer = setInterval(() => {
+      if (!document.hidden) refresh();
+    }, 3000);
+    const onVisible = () => {
+      if (!document.hidden) refresh();
+    };
+    addEventListener('visibilitychange', onVisible);
     return () => {
       clearInterval(timer);
+      removeEventListener('visibilitychange', onVisible);
       map.remove();
     };
   });

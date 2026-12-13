@@ -336,6 +336,10 @@ class Recording(Base):
     tone: Mapped[str | None] = mapped_column(String(16), nullable=True)  # the CTCSS tone or DCS code heard, as subaudible.label
     # Pages heard in the call, named from the Tone-outs table when it was stored: [{a, b, at, id, name}].
     tone_outs: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # A decoded data packet, not a voice call: no audio file, no uploads. data_note is
+    # the decoder's message (site identity, synchronization broadcast, and so on).
+    data_only: Mapped[bool | None] = mapped_column(nullable=True)
+    data_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
     # Snapshots, so transcripts can still be found after the target is deleted.
     clearcut_system: Mapped[str | None] = mapped_column(String(64), nullable=True)
     clearcut_talkgroup: Mapped[int | None] = mapped_column(nullable=True)

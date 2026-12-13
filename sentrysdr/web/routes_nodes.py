@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import math
+import shutil
 import tempfile
 import time
 import uuid
@@ -23,7 +24,7 @@ from .. import BUILD_ID, __version__, aio, feeds, security, toneouts
 from ..config import SERIAL_RE
 from ..context import Context
 from ..engine import MeasureError
-from ..models import Node, Source, Target, User
+from ..models import Node, PeerLink, Recorder, Source, Target, User
 from .deps import admin_user, ctx_of, get_db, ip_of
 
 log = logging.getLogger("sentrysdr.nodes")
@@ -33,6 +34,9 @@ ENROLL_TOKEN_SECONDS = 86400
 ENROLL_LIMIT = 10
 ENROLL_WINDOW = 3600
 MAX_CALL_BYTES = 256 * 1024 * 1024
+CALL_UPLOAD_LIMIT = 20  # calls per node per minute
+CALL_UPLOAD_WINDOW = 60
+CALL_UPLOAD_RESERVE_BYTES = 1024 ** 3  # leave at least this much disk free
 MAX_FRAME_SERIAL = 64
 
 
@@ -214,9 +218,13 @@ def clean_meta(raw: dict, node: Node, db) -> dict:
         raise HTTPException(403, "That serial doesn't belong to this node")
     source = db.scalar(select(Source).where(Source.node_id == node.id, Source.serial == serial))
     meta["source_id"] = source.id if source else None
-    # An enrolled node is trusted to name a target; a revoked key can't reach here.
-    if meta["target_id"] is not None and db.get(Target, meta["target_id"]) is None:
-        meta["target_id"] = None
+    if meta["target_id"] is not None:
+        # A node may only attribute a call to a target assigned to its own source.
+        # Without this, a compromised slave could borrow another target's upload
+        # credentials and feed identity by naming its id.
+        if source is None or db.scalar(select(Recorder.id).where(
+                Recorder.source_id == source.id, Recorder.target_id == meta["target_id"])) is None:
+            raise HTTPException(403, "That target isn't assigned to this source")
     if node.is_peer:
         # A peer's target ids mean something only on the peer, and must never name one of
         # ours by accident. Identity is rewritten in store_call from our adoption, or
@@ -240,6 +248,12 @@ async def receive_call(
     node = _authenticate(ctx, db, authorization)
     if node.is_peer and not (node.grants or {}).get("calls"):
         raise HTTPException(403, "Calls aren't granted to this peer")
+    key = f"node-call:{node.id}"
+    if ctx.limiter.blocked(key, CALL_UPLOAD_LIMIT, CALL_UPLOAD_WINDOW):
+        raise HTTPException(429, "Too many calls from this node. Try again shortly.")
+    ctx.limiter.hit(key, CALL_UPLOAD_WINDOW)
+    if shutil.disk_usage(ctx.cfg.recordings_dir).free <= CALL_UPLOAD_RESERVE_BYTES:
+        raise HTTPException(507, "Not enough free disk space for another call")
     try:
         clean = clean_meta(json.loads(meta), node, db)
     except ValueError as exc:
@@ -255,6 +269,8 @@ async def receive_call(
                 await asyncio.to_thread(handle.write, chunk)  # 256 MB of writes mustn't stall the loop
         if not _looks_like_mp3(path):
             raise HTTPException(422, "Audio is not MP3")
+        if shutil.disk_usage(ctx.cfg.recordings_dir).free <= CALL_UPLOAD_RESERVE_BYTES:
+            raise HTTPException(507, "Not enough free disk space for another call")
         created = await asyncio.to_thread(ctx.store_call, clean, path, node.name)
     return {"stored": created, "id": clean["id"]}
 
@@ -270,8 +286,11 @@ class NodeLink:
         self._last_desired: str | None = None
         self.outbox: asyncio.Queue = asyncio.Queue(256)
 
-    def request_live(self, serial: str, on: bool) -> bool:
-        return self._queue({"t": "live", "serial": serial, "on": on})
+    def request_live(self, serial: str, on: bool, frequency_hz: int | None = None) -> bool:
+        message = {"t": "live", "serial": serial, "on": on}
+        if frequency_hz is not None:
+            message["frequency_hz"] = frequency_hz
+        return self._queue(message)
 
     def request_measure(self, request_id: str, serial: str, request: dict) -> bool:
         return self._queue({"t": "measure", "id": request_id, "serial": serial, **request})
@@ -416,6 +435,65 @@ def clean_feed_status(raw) -> dict:
     return clean
 
 
+def store_agent_data(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
+    """A decoded data message from a slave, tied to that node's own source and target."""
+    serial = str(message.get("serial") or "")
+    data = message.get("data")
+    if serial not in allowed or not isinstance(data, dict):
+        return
+    at = _epoch(data.get("at"))
+    note = str(data.get("note") or "").strip()[:500]
+    try:
+        target_id = int(data["target_id"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if at is None or not note:
+        return
+    with ctx.db() as session:
+        source = session.scalar(select(Source).where(Source.node_id == node_id, Source.serial == serial))
+        if source is None or session.scalar(select(Recorder.id).where(
+                Recorder.source_id == source.id, Recorder.target_id == target_id)) is None:
+            return
+        node, target = session.get(Node, node_id), session.get(Target, target_id)
+        if node is None or target is None:
+            return
+        meta = {
+            "serial": serial, "source_id": source.id, "source_name": source.name,
+            "target_id": target.id, "target_name": target.name, "recorder_name": "",
+            "frequency_hz": target.frequency_hz, "modulation": target.modulation, "at": at, "note": note,
+        }
+        node_name = node.name
+    ctx.store_data_event(meta, node_name)
+
+
+def store_peer_data(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
+    """A peer's decoded data message, named by our adopted target when there is one."""
+    serial = str(message.get("serial") or "")
+    data = message.get("data")
+    if serial not in allowed or not isinstance(data, dict):
+        return
+    at = _epoch(data.get("at"))
+    note = str(data.get("note") or "").strip()[:500]
+    if at is None or not note:
+        return
+    with ctx.db() as session:
+        source = session.scalar(select(Source).where(Source.node_id == node_id, Source.serial == serial))
+        node = session.get(Node, node_id)
+        if source is None or node is None:
+            return
+        adopted = ctx._adopted_peer_target(session, {"source_id": source.id})
+        target_id = adopted.id if adopted is not None else None
+        target_name = adopted.name if adopted is not None else str(data.get("target_name") or source.name)[:120]
+        meta = {
+            "serial": serial, "source_id": source.id, "source_name": source.name,
+            "target_id": target_id, "target_name": target_name, "recorder_name": "",
+            "frequency_hz": int(data.get("frequency_hz") or 0),
+            "modulation": str(data.get("modulation") or "")[:12], "at": at, "note": note,
+        }
+        node_name = node.name
+    ctx.store_data_event(meta, node_name)
+
+
 def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
     kind = message.get("t")
     if kind == "status":
@@ -443,6 +521,8 @@ def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message
         serial, track_kind = message.get("serial"), message.get("kind")
         if serial in allowed and track_kind in ("adsb", "ais", "acars") and isinstance(message.get("data"), dict):
             ctx.update_tracks(track_kind, node_id, serial, message["data"])
+    elif kind == "data":
+        store_agent_data(ctx, node_id, allowed, message)
 
 
 PEER_GRANTS = ("tracks", "listen", "calls")
@@ -488,6 +568,11 @@ async def agent_socket(websocket: WebSocket):
             await websocket.close(code=4401)
             return
         is_peer, node_id = node.is_peer, node.id
+        if is_peer:
+            link = db.scalar(select(PeerLink).where(PeerLink.node_id == node.id))
+            if link is None or not link.enabled:
+                await websocket.close(code=4403)
+                return
     if is_peer:
         await _peer_socket(ctx, node_id, websocket)
         return
@@ -517,9 +602,9 @@ async def agent_socket(websocket: WebSocket):
         ctx.kick()
         # A listener may already be waiting (for example, after a reconnect).
         for key in ctx.live.active_keys():
-            owner, _, serial = key.partition(":")
+            owner, _, _serial = key.partition(":")
             if owner == str(node_id):
-                link.request_live(serial, True)
+                ctx._live_demand(key, True)
         last_seen_written = time.monotonic()
         while True:
             packet = await websocket.receive()
@@ -597,9 +682,9 @@ async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
         ctx.kick()
         # A listener may already be waiting (for example, after a reconnect).
         for key in ctx.live.active_keys():
-            owner, _, serial = key.partition(":")
+            owner, _, _serial = key.partition(":")
             if owner == str(node_id):
-                link.request_live(serial, True)
+                ctx._live_demand(key, True)
         last_seen_written = time.monotonic()
         refused = {"tracks": False, "live": False}
         while True:
@@ -620,6 +705,8 @@ async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
                     kind = message.get("t")
                     if kind == "status" or (kind == "tracks" and grants["tracks"]):
                         handle_agent_message(ctx, node_id, allowed, message)
+                    elif kind == "data" and grants["calls"]:
+                        store_peer_data(ctx, node_id, allowed, message)
                     elif kind == "tracks" and not refused["tracks"]:
                         refused["tracks"] = True
                         link.send({"t": "error", "text": "tracks aren't granted to this peer link"})

@@ -508,6 +508,15 @@ def test_nobody_can_take_a_view_only_tuner():
     assert state["view_only"] and not state["can_claim"] and not state["can_take"] and state["channels"][0]["name"] == "Fire"
 
 
+def test_one_user_cannot_hold_every_tuner_slot():
+    from sentrysdr.tuner_hub import TunerError, TunerHub
+    hub = TunerHub(lambda *_: True)
+    hub.join((1, "S"), 7, "Ada", is_admin=False)
+    hub.join((2, "T"), 7, "Ada", is_admin=False)
+    with pytest.raises(TunerError, match="2 tuners open"):
+        hub.join((3, "U"), 7, "Ada", is_admin=False)
+
+
 def test_a_multi_channel_sdr_is_listed_as_a_tuner(admin, ctx):
     source = multi_source(admin, ("Fire", 154.43))
     listed = admin.get("/api/tuners").json()

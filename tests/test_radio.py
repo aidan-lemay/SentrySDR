@@ -107,6 +107,15 @@ def test_all_sources_visible_to_any_user(admin, listener):
     assert [s["name"] for s in listener.get("/api/sources").json()] == ["Source 1"]
 
 
+def test_ais_feed_destinations_must_be_public():
+    private = {"udp": [{"service": "aishub", "host": "127.0.0.1", "port": 1234}]}
+    with pytest.raises(feeds.FeedError, match="public destination"):
+        feeds.clean("ais", private)
+    with pytest.raises(feeds.FeedError, match="public destination"):
+        feeds.clean("ais", {"udp": [{"service": "aishub", "host": "10.0.0.5", "port": 1234}]})
+    assert feeds.clean("ais", {"udp": [{"service": "aishub", "host": "8.8.8.8", "port": 1234}]})["udp"][0]["host"] == "8.8.8.8"
+
+
 def test_source_view_reports_decoded_data_without_a_call(admin, ctx):
     source = make_source(admin)
     ctx.set_status(ctx.local_node_id, "SER1", {

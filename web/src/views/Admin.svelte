@@ -1458,7 +1458,7 @@
     <fieldset>
       <legend>Import</legend>
       <p class="small">CSV: name, A tone, B tone, notes. Duplicates are skipped. Rows land in <strong>{toneTable?.name ?? 'the default table'}</strong>, the selected table above.</p>
-      <textarea class="mono" rows="6" bind:value={toneOutCsv} placeholder="Station 5,1006.9,1530.0,Engine 5 and Rescue 5"></textarea>
+      <textarea class="mono" rows="6" aria-label="Tone-outs CSV" bind:value={toneOutCsv} placeholder="Station 5,1006.9,1530.0,Engine 5 and Rescue 5"></textarea>
       <div class="buttons form-buttons"><button class="main" disabled={!toneOutCsv.trim()}>Import</button>
         <button type="button" onclick={exportToneOuts}>Export {toneTable?.name ?? 'table'}</button></div>
     </fieldset>

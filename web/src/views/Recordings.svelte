@@ -17,6 +17,7 @@
   let end = $state('');
   let protectedOnly = $state(false);
   let importantOnly = $state(false);
+  let dataFilter = $state('voice');  // voice by default; all or data on request
   let order = $state('desc');
   let error = $state('');
   let loaded = $state(false);
@@ -31,12 +32,12 @@
   const targetFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('target_id'));  // from a channel's name on a call
 
   // The filters last searched with. Polling uses these, not what's half typed in the form.
-  const DEFAULTS = { search: '', start: '', end: '', protectedOnly: false, importantOnly: false, order: 'desc' };
+  const DEFAULTS = { search: '', start: '', end: '', protectedOnly: false, importantOnly: false, data: 'voice', order: 'desc' };
   let applied = $state({ ...DEFAULTS });
   // Anything typed, ticked or linked that isn't the default view: Clear then shows.
-  const filtered = $derived(!!(sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter || search || start || end || protectedOnly || importantOnly || order !== 'desc'));
+  const filtered = $derived(!!(sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter || search || start || end || protectedOnly || importantOnly || dataFilter !== 'voice' || order !== 'desc'));
   let generation = 0;
-  let loadFailed = false;
+  let loadFailed = $state(false);
 
   async function load() {
     const params = new URLSearchParams({ limit: PAGE, offset });
@@ -50,6 +51,8 @@
     if (applied.end) params.set('end', new Date(applied.end).getTime() / 1000);
     if (applied.protectedOnly) params.set('protected', 'true');
     if (applied.importantOnly) params.set('important', 'true');
+    if (applied.data === 'data') params.set('data_only', 'true');
+    if (applied.data === 'voice') params.set('data_only', 'false');
     if (applied.order !== 'desc') params.set('order', applied.order);
     const mine = ++generation;
     try {
@@ -84,13 +87,14 @@
 
   function applyFilters(event) {
     event.preventDefault();
-    applied = { search, start, end, protectedOnly, importantOnly, order };
+    applied = { search, start, end, protectedOnly, importantOnly, data: dataFilter, order };
     offset = 0;
     load();
   }
 
   function clearFilters() {
     ({ search, start, end, protectedOnly, importantOnly, order } = DEFAULTS);
+    dataFilter = DEFAULTS.data;
     applied = { ...DEFAULTS };
     offset = 0;
     if (sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter) location.hash = '#/recordings';  // the route change reloads
@@ -210,6 +214,13 @@
         <option value="asc">Oldest first</option>
       </select>
     </label>
+    <label class="field"><span>Calls</span>
+      <select bind:value={dataFilter} onchange={applyFilters}>
+        <option value="all">All calls</option>
+        <option value="data">Data only</option>
+        <option value="voice">Voice only</option>
+      </select>
+    </label>
     <details>
       <summary class="small">Date and other filters</summary>
       <label class="field"><span>From</span><input type="datetime-local" bind:value={start} /></label>
@@ -230,6 +241,9 @@
     <div class="call" class:important={call.important || call.matches.length}>
       <div>{#if call.target_id}<a class="filter-link" href={`#/recordings?target_id=${call.target_id}`}><strong>{call.target_name || 'Unknown target'}</strong></a>{:else}<strong>{call.target_name || 'Unknown target'}</strong>{/if} <span class="mono small nowrap">{formatMHz(call.frequency_hz)}</span></div>
       <div class="small">{formatTime(call.started_at)}, {formatDuration(call.duration)}, {formatSize(call.size_bytes)}</div>
+      {#if call.data_only && call.data_note}
+        <div class="small data-note"><strong>Data:</strong> {call.data_note}</div>
+      {/if}
       <div class="small dim">
         {call.source_name} on {call.node_name}{#if call.tone || call.tone_outs?.length} · {/if}
         {#if call.tone}<a class="mono small tone-chip" href={`#/recordings?tone=${encodeURIComponent(call.tone)}`} title="Show only calls with this tone">{call.tone}</a>{/if}
@@ -241,8 +255,9 @@
           {#if call.important}{call.matches.length ? ' · ' : ''}<span class="st-bad">Important{call.important_by ? `, marked by ${call.important_by}` : ''}</span>{/if}
         </div>
       {/if}
-      {#if call.protected || call.uploads.length}
+      {#if call.data_only || call.protected || call.uploads.length}
         <div class="small flags">
+          {#if call.data_only}<span class="st-warn">Data only - no voice</span>{/if}
           {#if call.protected}<span class="st-ok">Protected</span>{/if}
           {#each call.uploads as upload}
             <span class={uploadClass(upload.status)} title={upload.detail || null}>{UPLOAD_LABEL[upload.destination]}: {upload.detail?.startsWith('Skipped') ? 'skipped' : upload.status}</span>
@@ -250,16 +265,18 @@
           {/each}
         </div>
       {/if}
-      <!-- svelte-ignore a11y_media_has_caption -->
-      <audio src={`api/recordings/${call.id}/audio`} controls preload="none"></audio>
+      {#if !call.data_only}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <audio src={`api/recordings/${call.id}/audio`} controls preload="metadata"></audio>
+      {/if}
       {#if call.transcript}
         <div class="transcript">{call.transcript}</div>
       {:else if requested[call.id]}
         <p class="small dim">Transcript requested. It will appear here once ClearCut has finished.</p>
       {/if}
       <div class="buttons">
-        {#if can('download')}<a class="button" href={`api/recordings/${call.id}/download`} download>Download</a>{/if}
-        {#if can('transcribe') && uploadedToClearcut(call) && !call.transcript && !requested[call.id]}
+        {#if !call.data_only && can('download')}<a class="button" href={`api/recordings/${call.id}/download`} download>Download</a>{/if}
+        {#if !call.data_only && can('transcribe') && uploadedToClearcut(call) && !call.transcript && !requested[call.id]}
           <button disabled={transcribing[call.id]} onclick={() => requestTranscript(call)}>{transcribing[call.id] ? 'Requesting...' : 'Get transcript'}</button>
         {/if}
         {#if can('protect')}
@@ -272,7 +289,7 @@
       </div>
     </div>
   {:else}
-    {#if loaded}<p class="pad dim">No recordings found.</p>{/if}
+    {#if loaded && !loadFailed}<p class="pad dim">No recordings found.</p>{/if}
   {/each}
 </div>
 
