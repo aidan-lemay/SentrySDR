@@ -30,6 +30,7 @@ B_MIN = 1.8
 LONG_MIN = 4.5  # one long tone on its own: a group or all-call page
 BETWEEN_MAX = 0.4  # the gap allowed between A and B
 MATCH = 0.015  # a heard tone matches a table tone within 1.5%, as most decoders
+CLEAR_MATCH = 0.005  # the reset tone is exactly 1 kHz; QC2's 1006.9 Hz A is not it
 MAX_PAGES = 10
 
 
@@ -138,8 +139,13 @@ class Detector:
 
 
 def _is_clear(run: "Run", after: "Run") -> bool:
-    """The page's third tone: fixed at CLEAR_HZ and close behind the one it resets."""
-    return abs(run.hz - CLEAR_HZ) <= MATCH * CLEAR_HZ and run.start - after.end <= BETWEEN_MAX
+    """The page's third tone: fixed at CLEAR_HZ and close behind the one it resets.
+
+    The tight tolerance matters when another page follows: a 1006.9 Hz A tone is
+    within the table's 1.5% match but is not the 1 kHz clear, and consuming it as
+    one would drop that next page.
+    """
+    return abs(run.hz - CLEAR_HZ) <= CLEAR_MATCH * CLEAR_HZ and run.start - after.end <= BETWEEN_MAX
 
 
 HYSTERESIS = 0.7  # of the frame's RMS: a rise counts from below -h to above +h, so noise can't add any

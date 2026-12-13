@@ -108,6 +108,19 @@ def test_a_page_followed_by_its_clear_tone():
     assert pages[0]["clear"] is True
 
 
+def test_several_pages_before_one_clear():
+    """A page whose A is 1006.9 Hz must not be eaten as the 1 kHz clear of the one before it."""
+    call = np.concatenate([tone(853.5, 1.0), tone(1421.7, 3.0), tone(1006.9, 1.0), tone(1530.0, 3.0),
+                           tone(647.5, 1.0), tone(1305.4, 3.0), tone(1000.0, 1.0), voice(1.0)])
+    pages = heard(call)
+    assert [(p["a"], p["b"]) for p in pages] == [
+        (pytest.approx(853.5, abs=2), pytest.approx(1421.7, abs=2)),
+        (pytest.approx(1006.9, abs=2), pytest.approx(1530.0, abs=2)),
+        (pytest.approx(647.5, abs=2), pytest.approx(1305.4, abs=2)),
+    ]
+    assert [bool(p.get("clear")) for p in pages] == [False, False, True]
+
+
 def test_the_clear_cannot_be_mistaken_for_the_next_pages_a():
     """Without recognising the clear, it could pair with a later long tone as a phantom page."""
     call = np.concatenate([tone(853.5, 1.0), tone(1421.7, 3.0), tone(1000.0, 1.0), tone(647.5, 5.0)])
