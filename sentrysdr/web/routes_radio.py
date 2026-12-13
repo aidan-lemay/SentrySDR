@@ -18,7 +18,7 @@ from ..config import SERIAL_RE
 from ..context import Context
 from ..engine import MeasureError
 from ..models import ANTENNA_UNITS, Antenna, ToneTable, UploadSystem, Node, Recorder, SdrProfile, Source, Target, User, free_rtl_tcp_port, now
-from .deps import admin_user, ctx_of, current_user, effective_permissions, get_db, ip_of, require
+from .deps import _current_session, admin_user, ctx_of, current_user, effective_permissions, get_db, ip_of, require
 from .routes_messages import annotate_aircraft
 
 router = APIRouter(prefix="/api")
@@ -1224,12 +1224,22 @@ async def live_audio(source_id: int, request: Request, target_id: int | None = N
     ctx.audit("live.started", user=user, ip=ip_of(request), target=source.name)
 
     async def stream():
+        recheck_at = time.time() + 15
         try:
             while True:
                 try:
                     yield await aio.wait_for(queue.get(), 15)
                 except asyncio.TimeoutError:
                     if await request.is_disconnected():
+                        return
+                if time.time() >= recheck_at:
+                    recheck_at = time.time() + 15
+                    # A disabled account, a signed-out session or a removed permission
+                    # ends a stream that was already open when it changed.
+                    with ctx.db() as session:
+                        found = _current_session(request, session)
+                        allowed = found is not None and "listen_live" in effective_permissions(found[0])
+                    if not allowed:
                         return
         finally:
             _live_counts[user.id] -= 1
