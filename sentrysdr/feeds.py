@@ -11,6 +11,7 @@ AIS is sent by AIS-catcher over UDP to the address each service assigns.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import socket
@@ -64,16 +65,19 @@ def clean(kind: str, raw) -> dict:
         # Above 1024: the service runs unprivileged, and low ports are other services' anyway.
         return {"aggregators": aggregators, "beast_port": None if beast in (None, "") else _port(beast, 1025)}
     if kind == "ais":
+        items = list(raw.get("udp") or [])[:MAX_AIS_DESTINATIONS + 1]
+        if len(items) > MAX_AIS_DESTINATIONS:
+            raise FeedError(f"At most {MAX_AIS_DESTINATIONS} AIS destinations")
         destinations = []
-        for item in list(raw.get("udp") or [])[:MAX_AIS_DESTINATIONS + 1]:
+        for item in items:
             if not isinstance(item, dict) or item.get("service") not in AIS_SERVICES:
                 raise FeedError("Unknown AIS service")
             host = str(item.get("host") or "").strip()
             if not HOST_RE.match(host):
                 raise FeedError(f"{AIS_SERVICES[item['service']]} needs a host name or IP address")
-            destinations.append({"service": item["service"], "host": host, "port": _port(item.get("port"))})
-        if len(destinations) > MAX_AIS_DESTINATIONS:
-            raise FeedError(f"At most {MAX_AIS_DESTINATIONS} AIS destinations")
+            port = _port(item.get("port"))
+            _public_host(host, AIS_SERVICES[item["service"]])
+            destinations.append({"service": item["service"], "host": host, "port": port})
         return {"community": bool(raw.get("community")), "udp": destinations}
     if raw and any(raw.values()):
         raise FeedError("Only ADS-B and AIS targets can feed other services")
@@ -105,6 +109,26 @@ def readsb_args(feeds: dict, feeder_uuid: str | None) -> list[str]:
     if beast:
         args += ["--net-bo-port", str(beast)]
     return args
+
+
+def _public_host(host: str, service: str) -> None:
+    """Refuse loopback, private, link-local and reserved AIS destinations.
+
+    AIS-catcher sends UDP, so an operator-controlled destination is a way to reach
+    the master's or a slave's internal network. Resolve names too: a hostname that
+    points at 127.0.0.1 is the same problem as typing the address.
+    """
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)}
+    except OSError:
+        raise FeedError(f"{service} needs a host name or IP address that resolves") from None
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address.split("%", 1)[0])
+        except ValueError:
+            raise FeedError(f"{service} needs a host name or IP address") from None
+        if not ip.is_global:
+            raise FeedError(f"{service} needs a public destination address, not {address}")
 
 
 def ais_args(feeds: dict) -> list[str]:
