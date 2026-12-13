@@ -138,8 +138,11 @@ def off_link(ctx, user: User, api: bool = False) -> str:
     return f"{base}/api/email/off?{query}" if api else f"{base}/#/email-off?{query}"
 
 
-def can_email(user: User) -> bool:
-    return bool(user.status == "active" and user.email_alerts and user.email_verified and user.email_verified == user.email)
+def can_email(ctx, user: User) -> bool:
+    from .web.deps import email_banned  # the web package imports this module's context
+
+    return bool(user.status == "active" and user.email_alerts and user.email_verified
+                and user.email_verified == user.email and not email_banned(ctx, user.email))
 
 
 # --- matching ----------------------------------------------------------------
@@ -312,7 +315,7 @@ def pending(ctx) -> list[tuple[int, str, str, dict, list[dict]]]:
         session.execute(delete(EmailLog).where(EmailLog.sent_at < now - SENT_KEEP_SECONDS))
         session.commit()
         for user in session.scalars(select(User).where(User.email_alerts.is_(True), User.status == "active")):
-            if not can_email(user):
+            if not can_email(ctx, user):
                 continue
             window = (user.email_window if user.email_window in WINDOWS else DEFAULT_WINDOW) * 60
             # Only an emergency or a tone-out goes before the gap is up.
