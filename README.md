@@ -553,6 +553,10 @@ A target set to **Decode tone-outs** finds fire and EMS pages in its calls: two-
 - **CPU:** a pitch check every 50 ms plus a purity check, about 6 ms a second of audio on a laptop, only while a call is on air, and only on targets with it on. Off costs nothing.
 - In testing it found pages down to about 6 dB signal to noise, and nothing in voice.
 
+### P25 data packets
+
+A digital target also logs decoded control and status messages — network and RFSS site identity, synchronization broadcasts with the system clock, system information, and similar messages — in **Recordings**. They are tagged with the target, source, frequency and time like a call, but have no audio, download or transcript, are never uploaded, and show **Data only - no voice** where a call's uploads would be. Identical repeats from the same channel are suppressed for 30 seconds, and the entries follow the normal recording retention.
+
 ### Upload systems
 
 Broadcastify Calls, ClearCut and RDIO Scanner are set up the same way:

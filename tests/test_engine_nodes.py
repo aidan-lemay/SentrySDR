@@ -27,7 +27,7 @@ from sentrysdr.config import Config
 from sentrysdr.context import Context
 from sentrysdr.engine import PcmFramer, Supervisor
 from sentrysdr.live import LiveHub, silence_needed
-from sentrysdr.models import Node, Recording
+from sentrysdr.models import Node, Recorder, Recording, Source, Target
 from sentrysdr.slave import TRACKS_BUFFER_MAX, NodeRevoked, Slave, encode_live_frame, ws_url
 from sentrysdr.web import create_app
 from sentrysdr.web.routes_nodes import decode_live_frame
@@ -70,13 +70,13 @@ async def wait_for(condition, timeout=15.0):
     return False
 
 
-def supervisor(cfg, calls, pcm=None, statuses=None, tracks=None, devices=("SER1", "SER2")):
+def supervisor(cfg, calls, pcm=None, statuses=None, tracks=None, devices=("SER1", "SER2"), data=None):
     async def sink(meta, path):
         calls.append((meta, path.read_bytes()[:3], path.stat().st_size))
     return Supervisor(
         cfg, sink, pcm or (lambda *_: None), tracks or (lambda *_: None),
         (lambda serial, status: statuses.setdefault(serial, []).append(status)) if statuses is not None else (lambda *_: None),
-        enumerate_fn=lambda: list(devices),
+        enumerate_fn=lambda: list(devices), data_sink=data,
     )
 
 
@@ -200,6 +200,43 @@ async def test_digital_pipeline_pipes_tuner_into_decoder(tmp_path):
     assert calls[0][0]["modulation"] == "p25p1"
 
 
+def test_decoder_heard_reports_complete_data_messages():
+    heard = engine.DecoderHeard()
+    assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.feed(" Network Status Broadcast TSBK - Abbreviated ")
+    assert heard.feed("  WACN [BB800] SYSID [280] NAC [19F]")
+    assert heard.feed("15:49:57 Sync: +P25p1 NAC/CC: 415;  TSBK")
+    events = heard.take_events()
+    assert len(events) == 1
+    assert events[0]["kind"] == "Network Status Broadcast"
+    assert "WACN [BB800] SYSID [280]" in events[0]["text"]
+    assert heard.take_events() == []
+
+    assert heard.feed(" Synchronization Broadcast")
+    assert heard.feed("  Date: 2026.12.07 Time: 20:41:07 UTC")
+    assert heard.feed("15:50:00 Sync: +P25p1 NAC/CC: 415;  TSBK")
+    events = heard.take_events()
+    assert len(events) == 1
+    assert events[0]["kind"] == "Synchronization Broadcast"
+    assert events[0]["text"].endswith("Date: 2026.12.07 Time: 20:41:07 UTC")
+
+
+def test_a_bare_control_sync_is_logged_periodically(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(engine.time, "time", lambda: clock[0])
+    heard = engine.DecoderHeard()
+    assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.take_events() == []
+    clock[0] += 31
+    assert heard.feed("15:50:27 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    events = heard.take_events()
+    assert len(events) == 1 and events[0]["kind"] == "Control channel"
+    assert "Site 004" in events[0]["text"]
+    clock[0] += 1
+    assert heard.feed("15:50:28 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.take_events() == []  # the 30-second floor holds across syncs
+
+
 def test_decoder_heard_summarizes_control_data():
     heard = engine.DecoderHeard()
     assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
@@ -212,6 +249,31 @@ def test_decoder_heard_summarizes_control_data():
     assert heard.feed("  MFID 90 (Moto); Opcode: 0E; 0000000000000000")
     assert "MFID 90" in heard.note and heard.note.endswith("2026.12.07 20:41:07 UTC")
     assert not heard.feed("Sync: no sync")
+
+
+async def test_digital_data_messages_are_emitted(tmp_path):
+    bins = tmp_path / "bin"
+    install_tool(bins, "rtl_fm", "#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+    install_tool(bins, "dsd-fme", """#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK\\n")
+sys.stderr.write(" Network Status Broadcast TSBK - Abbreviated\\n")
+sys.stderr.write("  WACN [BB800] SYSID [280] NAC [19F]\\n")
+sys.stderr.flush()
+time.sleep(1.1)
+sys.stderr.write("15:49:57 Sync: +P25p1 NAC/CC: 415;  TSBK\\n")
+sys.stderr.flush()
+time.sleep(60)
+""")
+    events = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [],
+                     data=lambda serial, spec, event: events.append(event))
+    try:
+        await sup.apply({"SER1": spec(modulation="p25p1")})
+        assert await wait_for(lambda: any(e.get("kind") == "Network Status Broadcast" for e in events))
+        assert any("WACN [BB800] SYSID [280]" in e["text"] for e in events)
+    finally:
+        await sup.shutdown()
 
 
 async def test_digital_data_updates_status_without_a_call(tmp_path):
@@ -1272,6 +1334,26 @@ def test_acars_floods_are_capped(ctx, monkeypatch):
     for i in range(20):
         ctx.update_tracks("acars", 7, "S", {"message": {"text": str(i)}})
     assert len(stored) == 5
+
+
+def test_slave_data_messages_become_data_only_recordings(ctx):
+    from sentrysdr.web.routes_nodes import handle_agent_message
+    with ctx.db() as session:
+        node = Node(id=7, name="field", status="active", serials=["S"])
+        source = Source(node_id=7, serial="S", name="Control")
+        target = Target(name="P25 control", frequency_hz=452_075_000, modulation="p25p1")
+        session.add_all([node, source, target])
+        session.flush()
+        session.add(Recorder(name="Control", source_id=source.id, target_id=target.id))
+        session.commit()
+        target_id = target.id
+    handle_agent_message(ctx, 7, ["S"], {"t": "data", "serial": "S", "data": {
+        "at": time.time(), "target_id": target_id,
+        "note": "Network Status Broadcast · WACN [BB800] SYSID [280] Site [004]"}})
+    with ctx.db() as session:
+        row = session.query(Recording).one()
+        assert row.data_only is True and row.data_note.startswith("Network Status Broadcast")
+        assert row.target_name == "P25 control" and row.size_bytes == 0
 
 
 def test_slave_times_are_checked(ctx):

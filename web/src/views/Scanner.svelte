@@ -32,7 +32,7 @@
   async function poll() {
     if (!player.on || !chosen.length || document.hidden) return;
     try {
-      const reply = await api(`recordings?targets=${chosen.join(',')}&ended_after=${player.since - 1}&limit=50`);
+      const reply = await api(`recordings?targets=${chosen.join(',')}&ended_after=${player.since - 1}&data_only=false&limit=50`);
       player.offer(reply.items);
       error = '';
     } catch (failure) {

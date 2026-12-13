@@ -23,7 +23,7 @@ from .. import BUILD_ID, __version__, aio, feeds, security, toneouts
 from ..config import SERIAL_RE
 from ..context import Context
 from ..engine import MeasureError
-from ..models import Node, Source, Target, User
+from ..models import Node, PeerLink, Recorder, Source, Target, User
 from .deps import admin_user, ctx_of, get_db, ip_of
 
 log = logging.getLogger("sentrysdr.nodes")
@@ -416,6 +416,65 @@ def clean_feed_status(raw) -> dict:
     return clean
 
 
+def store_agent_data(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
+    """A decoded data message from a slave, tied to that node's own source and target."""
+    serial = str(message.get("serial") or "")
+    data = message.get("data")
+    if serial not in allowed or not isinstance(data, dict):
+        return
+    at = _epoch(data.get("at"))
+    note = str(data.get("note") or "").strip()[:500]
+    try:
+        target_id = int(data["target_id"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if at is None or not note:
+        return
+    with ctx.db() as session:
+        source = session.scalar(select(Source).where(Source.node_id == node_id, Source.serial == serial))
+        if source is None or session.scalar(select(Recorder.id).where(
+                Recorder.source_id == source.id, Recorder.target_id == target_id)) is None:
+            return
+        node, target = session.get(Node, node_id), session.get(Target, target_id)
+        if node is None or target is None:
+            return
+        meta = {
+            "serial": serial, "source_id": source.id, "source_name": source.name,
+            "target_id": target.id, "target_name": target.name, "recorder_name": "",
+            "frequency_hz": target.frequency_hz, "modulation": target.modulation, "at": at, "note": note,
+        }
+        node_name = node.name
+    ctx.store_data_event(meta, node_name)
+
+
+def store_peer_data(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
+    """A peer's decoded data message, named by our adopted target when there is one."""
+    serial = str(message.get("serial") or "")
+    data = message.get("data")
+    if serial not in allowed or not isinstance(data, dict):
+        return
+    at = _epoch(data.get("at"))
+    note = str(data.get("note") or "").strip()[:500]
+    if at is None or not note:
+        return
+    with ctx.db() as session:
+        source = session.scalar(select(Source).where(Source.node_id == node_id, Source.serial == serial))
+        node = session.get(Node, node_id)
+        if source is None or node is None:
+            return
+        adopted = ctx._adopted_peer_target(session, {"source_id": source.id})
+        target_id = adopted.id if adopted is not None else None
+        target_name = adopted.name if adopted is not None else str(data.get("target_name") or source.name)[:120]
+        meta = {
+            "serial": serial, "source_id": source.id, "source_name": source.name,
+            "target_id": target_id, "target_name": target_name, "recorder_name": "",
+            "frequency_hz": int(data.get("frequency_hz") or 0),
+            "modulation": str(data.get("modulation") or "")[:12], "at": at, "note": note,
+        }
+        node_name = node.name
+    ctx.store_data_event(meta, node_name)
+
+
 def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
     kind = message.get("t")
     if kind == "status":
@@ -443,6 +502,8 @@ def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message
         serial, track_kind = message.get("serial"), message.get("kind")
         if serial in allowed and track_kind in ("adsb", "ais", "acars") and isinstance(message.get("data"), dict):
             ctx.update_tracks(track_kind, node_id, serial, message["data"])
+    elif kind == "data":
+        store_agent_data(ctx, node_id, allowed, message)
 
 
 PEER_GRANTS = ("tracks", "listen", "calls")
@@ -620,6 +681,8 @@ async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
                     kind = message.get("t")
                     if kind == "status" or (kind == "tracks" and grants["tracks"]):
                         handle_agent_message(ctx, node_id, allowed, message)
+                    elif kind == "data" and grants["calls"]:
+                        store_peer_data(ctx, node_id, allowed, message)
                     elif kind == "tracks" and not refused["tracks"]:
                         refused["tracks"] = True
                         link.send({"t": "error", "text": "tracks aren't granted to this peer link"})

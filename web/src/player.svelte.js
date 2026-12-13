@@ -48,7 +48,7 @@ export class CallPlayer {
   offer(calls) {
     if (!this.on) return;
     const fresh = calls
-      .filter((call) => call.ended_at > this.#since && !this.#seen.has(call.id))
+      .filter((call) => !call.data_only && call.ended_at > this.#since && !this.#seen.has(call.id))
       .sort((a, b) => a.ended_at - b.ended_at);
     for (const call of fresh) this.#seen.add(call.id);
     if (this.#seen.size > 5000) {

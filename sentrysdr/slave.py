@@ -77,7 +77,7 @@ class Slave:
         self.measure_tasks: set[asyncio.Task] = set()
         self.supervisor = Supervisor(
             cfg, self._spool_call, self._on_pcm, self._on_tracks, self._on_status, enumerate_fn,
-            tuner_out=self._on_tuner,
+            tuner_out=self._on_tuner, data_sink=self._on_data,
         )
 
     # --- engine callbacks -------------------------------------------------
@@ -137,6 +137,13 @@ class Slave:
 
     def _on_status(self, serial: str, status: dict) -> None:
         self.status[serial] = status
+
+    def _on_data(self, serial: str, spec: dict, event: dict) -> None:
+        """A decoded data message, for the master to put in its recordings list."""
+        self._send(json.dumps({"t": "data", "serial": serial, "data": {
+            **event, "target_id": spec.get("target_id"), "frequency_hz": spec.get("frequency_hz"),
+            "modulation": spec.get("modulation"),
+        }}))
 
     def _send(self, message) -> None:
         if self.outgoing is not None and not self.outgoing.full():

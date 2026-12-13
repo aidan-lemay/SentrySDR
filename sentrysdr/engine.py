@@ -30,6 +30,9 @@ log = logging.getLogger("sentrysdr.engine")
 READ_SIZE = 4096
 HEARD_MAX = 300  # the status line's share of a source row
 HEARD_PUBLISH_SECONDS = 1.0  # dsd-fme prints a sync every ~180 ms; the browser needs far fewer
+DATA_EVENT_MAX = 500  # one decoded data message's text
+DATA_HEADERS = ("Network Status Broadcast", "RFSS Status Broadcast", "Adjacent Status Broadcast",
+                "Synchronization Broadcast", "System Information", "Identifier Update", "MFID")
 RESTART_MIN = 2.0
 RESTART_MAX = 60.0
 PRESENCE_SECONDS = 3.0  # how often a running SDR checks its stick is still plugged in
@@ -271,6 +274,25 @@ class DecoderHeard:
         self._detail_text = ""
         self._clock = ""
         self._detail = 0
+        self._packet: list[str] = []
+        self._packet_at = 0.0
+        self._events: list[dict] = []
+        self._sync_at = 0.0
+        self._sync_base = ""
+        self._sync_has_detail = False
+        self._fallback_at = 0.0
+
+    def _flush_packet(self) -> None:
+        if not self._packet:
+            return
+        text = " · ".join(self._packet)[:DATA_EVENT_MAX]
+        kind = self._packet[0].split(" - ", 1)[0].split(" TSBK", 1)[0][:80]
+        self._events.append({"at": self._packet_at or time.time(), "kind": kind, "text": text})
+        self._packet = []
+
+    def take_events(self) -> list[dict]:
+        events, self._events = self._events, []
+        return events
 
     def _compose(self) -> str:
         return " · ".join(part for part in (self._base, self._detail_text, self._clock) if part)[:HEARD_MAX]
@@ -282,12 +304,36 @@ class DecoderHeard:
         if not text or text.startswith(("Sync: no sync", "Total ", "Exiting.")):
             return False
         if text.startswith("Sync:"):
-            self.at = time.time()
-            self._base = _heard_summary(text)
+            self._flush_packet()
+            now = time.time()
+            # A control channel that never prints a decoded message still has its site
+            # and system in each sync. Log one of those every 30 s so the recordings
+            # list shows the channel is alive; a real message replaces it in that turn.
+            if (self._sync_at and not self._sync_has_detail and now - self._fallback_at >= 30
+                    and any(part in self._sync_base for part in ("WACN", "SYS", "Site"))):
+                self._events.append({"at": self._sync_at, "kind": "Control channel", "text": self._sync_base})
+                self._fallback_at = now
+            self.at = now
+            self._sync_at, self._sync_base, self._sync_has_detail = now, _heard_summary(text), False
+            self._base = self._sync_base
             self._detail = 0
             if not self.note:  # keep the last complete message; a bare sync alone says less
                 self.note = self._compose()
             return True
+        data_header = next((header for header in DATA_HEADERS if text.startswith(header)), None)
+        packet_line = False
+        if data_header is not None:
+            self._flush_packet()
+            self._packet = [text]
+            self._packet_at = time.time()
+            self._sync_has_detail = True
+            packet_line = True
+        elif self._packet and not text.startswith(
+                ("Audio ", "Decoding ", "Enabling ", "Build Version", "MBElib", "CODEC2", "Sync:")):
+            # The lines after a status/TSBK header are its fields, until the next
+            # header or sync. Keep them with the message for the recordings log.
+            self._packet.append(text)
+            packet_line = True
         if self.at is not None and self._detail < 2 and not text.startswith(
                 ("Audio ", "Decoding ", "Enabling ", "Build Version", "MBElib", "CODEC2")):
             if self._detail == 0:
@@ -300,7 +346,7 @@ class DecoderHeard:
                 self._detail = 2
                 self.note = self._compose()
                 return True
-        return False
+        return packet_line
 
 
 def _heard_summary(line: str) -> str:
@@ -586,7 +632,10 @@ class Worker:
         self.sup.status(self.serial, self.snapshot())
 
     def _decoder_line(self, heard: DecoderHeard, line: str) -> None:
-        if not heard.feed(line):
+        fed = heard.feed(line)
+        for event in heard.take_events():
+            self.sup.data(self.serial, self.spec or {}, event)
+        if not fed:
             return
         self.last_heard_at = heard.at
         self.heard = heard.note
@@ -1450,8 +1499,11 @@ class Supervisor:
     def __init__(self, cfg: Config, call_sink: CallSink, pcm: PcmSink, tracks: TrackSink, status: Status,
                  enumerate_fn: Callable[[], list[str]] = sdr.enumerate_serials,
                  present_fn: Callable[[], set[str] | None] | None = None,
-                 tuner_out: Callable[[str, str, object], None] | None = None):
+                 tuner_out: Callable[[str, str, object], None] | None = None,
+                 data_sink: Callable[[str, dict, dict], None] | None = None):
         self.cfg, self.call_sink, self.pcm, self.tracks, self.status = cfg, call_sink, pcm, tracks, status
+        # A decoded data message: (serial, its running spec, {"at", "kind", "text"}).
+        self.data = data_sink or (lambda *_: None)
         # A web tuner's output: (serial, "frame", bytes) or (serial, "json", dict).
         self.tuner_out = tuner_out or (lambda *_: None)
         self.enumerate = enumerate_fn
