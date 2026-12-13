@@ -17,6 +17,7 @@
   let end = $state('');
   let protectedOnly = $state(false);
   let importantOnly = $state(false);
+  let dataFilter = $state('voice');  // voice by default; all or data on request
   let order = $state('desc');
   let error = $state('');
   let loaded = $state(false);
@@ -31,10 +32,10 @@
   const targetFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('target_id'));  // from a channel's name on a call
 
   // The filters last searched with. Polling uses these, not what's half typed in the form.
-  const DEFAULTS = { search: '', start: '', end: '', protectedOnly: false, importantOnly: false, order: 'desc' };
+  const DEFAULTS = { search: '', start: '', end: '', protectedOnly: false, importantOnly: false, data: 'voice', order: 'desc' };
   let applied = $state({ ...DEFAULTS });
   // Anything typed, ticked or linked that isn't the default view: Clear then shows.
-  const filtered = $derived(!!(sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter || search || start || end || protectedOnly || importantOnly || order !== 'desc'));
+  const filtered = $derived(!!(sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter || search || start || end || protectedOnly || importantOnly || dataFilter !== 'voice' || order !== 'desc'));
   let generation = 0;
   let loadFailed = $state(false);
 
@@ -50,6 +51,8 @@
     if (applied.end) params.set('end', new Date(applied.end).getTime() / 1000);
     if (applied.protectedOnly) params.set('protected', 'true');
     if (applied.importantOnly) params.set('important', 'true');
+    if (applied.data === 'data') params.set('data_only', 'true');
+    if (applied.data === 'voice') params.set('data_only', 'false');
     if (applied.order !== 'desc') params.set('order', applied.order);
     const mine = ++generation;
     try {
@@ -84,13 +87,14 @@
 
   function applyFilters(event) {
     event.preventDefault();
-    applied = { search, start, end, protectedOnly, importantOnly, order };
+    applied = { search, start, end, protectedOnly, importantOnly, data: dataFilter, order };
     offset = 0;
     load();
   }
 
   function clearFilters() {
     ({ search, start, end, protectedOnly, importantOnly, order } = DEFAULTS);
+    dataFilter = DEFAULTS.data;
     applied = { ...DEFAULTS };
     offset = 0;
     if (sourceFilter || callFilter || toneFilter || toneOutFilter || targetFilter) location.hash = '#/recordings';  // the route change reloads
@@ -208,6 +212,13 @@
       <select bind:value={order} onchange={applyFilters} disabled={player.on} title={player.on ? 'Autoplay shows the newest first' : null}>
         <option value="desc">Newest first</option>
         <option value="asc">Oldest first</option>
+      </select>
+    </label>
+    <label class="field"><span>Calls</span>
+      <select bind:value={dataFilter} onchange={applyFilters}>
+        <option value="all">All calls</option>
+        <option value="data">Data only</option>
+        <option value="voice">Voice only</option>
       </select>
     </label>
     <details>
