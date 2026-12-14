@@ -258,6 +258,8 @@ async def receive_call(
         clean = clean_meta(json.loads(meta), node, db)
     except ValueError as exc:
         raise HTTPException(422, "Invalid call metadata") from exc
+    node_name = node.name
+    db.close()  # the audio upload can be large; don't hold a pool connection for it
     with tempfile.TemporaryDirectory(dir=ctx.cfg.recordings_dir) as tmp:
         path = Path(tmp) / "call.mp3"
         size = 0
@@ -271,7 +273,7 @@ async def receive_call(
             raise HTTPException(422, "Audio is not MP3")
         if shutil.disk_usage(ctx.cfg.recordings_dir).free <= CALL_UPLOAD_RESERVE_BYTES:
             raise HTTPException(507, "Not enough free disk space for another call")
-        created = await asyncio.to_thread(ctx.store_call, clean, path, node.name)
+        created = await asyncio.to_thread(ctx.store_call, clean, path, node_name)
     return {"stored": created, "id": clean["id"]}
 
 
