@@ -1836,22 +1836,30 @@ async def test_broadcastify_retries_inside_its_time_window(admin, ctx, tmp_path)
 
 async def test_a_call_too_late_for_broadcastify_isnt_sent(admin, ctx, tmp_path):
     _, target = bcfy_target(admin)
-    call = bcfy_recording(ctx, target, tmp_path, started=time.time() - 75, duration=5)
+    call = bcfy_recording(ctx, target, tmp_path, started=time.time() - 20, duration=2)
     seen = []
     await run_bcfy(ctx, seen)
     job = bcfy_job(ctx, call)
     assert seen == [] and job.status == "failed" and "Too late for Broadcastify" in job.last_error
 
 
+async def test_a_long_call_that_just_ended_is_still_sent_to_broadcastify(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    call = bcfy_recording(ctx, target, tmp_path, started=time.time() - 20, duration=10)
+    seen = []
+    await run_bcfy(ctx, seen)
+    assert seen and bcfy_job(ctx, call).status == "done"
+
+
 async def test_broadcastify_sends_the_newest_call_first(admin, ctx, tmp_path):
     _, target = bcfy_target(admin)
     now = time.time()
-    older = bcfy_recording(ctx, target, tmp_path, started=now - 30, duration=2)
-    newer = bcfy_recording(ctx, target, tmp_path, started=now - 10, duration=2)
+    older = bcfy_recording(ctx, target, tmp_path, started=now - 10, duration=2)
+    newer = bcfy_recording(ctx, target, tmp_path, started=now - 4, duration=2)
     seen = []
     await run_bcfy(ctx, seen)
     stamps = [form_fields(r)["ts"]["body"] for r in seen if r.method == "POST"]
-    assert stamps == [str(int(now - 10)), str(int(now - 30))]
+    assert stamps == [str(int(now - 4)), str(int(now - 10))]
     assert bcfy_job(ctx, older).status == bcfy_job(ctx, newer).status == "done"
 
 
