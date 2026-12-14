@@ -560,6 +560,13 @@ def clean_peer_manifest(raw) -> list[dict]:
     return clean
 
 
+async def _close_socket(websocket: WebSocket, code: int) -> None:
+    try:
+        await websocket.close(code=code)
+    except (RuntimeError, WebSocketDisconnect):
+        pass
+
+
 @router.websocket("/agent/ws")
 async def agent_socket(websocket: WebSocket):
     ctx: Context = websocket.app.state.ctx
@@ -567,13 +574,13 @@ async def agent_socket(websocket: WebSocket):
         try:
             node = _authenticate(ctx, db, websocket.headers.get("authorization"))
         except HTTPException:
-            await websocket.close(code=4401)
+            await _close_socket(websocket, 4401)
             return
         is_peer, node_id = node.is_peer, node.id
         if is_peer:
             link = db.scalar(select(PeerLink).where(PeerLink.node_id == node.id))
             if link is None or not link.enabled:
-                await websocket.close(code=4403)
+                await _close_socket(websocket, 4403)
                 return
     if is_peer:
         await _peer_socket(ctx, node_id, websocket)
