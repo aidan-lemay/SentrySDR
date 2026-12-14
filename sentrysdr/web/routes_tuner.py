@@ -85,17 +85,25 @@ def _allowed(ctx, websocket: WebSocket, source_id: int) -> tuple[User, tuple[int
         return user, (source.node_id, source.serial), source.name
 
 
+async def _close(websocket: WebSocket, code: int = 1000) -> None:
+    """A browser that vanished may already have closed the socket; that is not an error."""
+    try:
+        await websocket.close(code=code)
+    except (RuntimeError, WebSocketDisconnect):
+        pass
+
+
 @router.websocket("/tuner/{source_id}/ws")
 async def tuner_socket(websocket: WebSocket, source_id: int):
     ctx = websocket.app.state.ctx
     origin = websocket.headers.get("origin")
     if origin is None or not origin_permitted(ctx.cfg, origin, websocket.headers):
-        await websocket.close(code=1008)
+        await _close(websocket, 1008)
         return
     ip = client_ip(ctx.cfg, websocket.client.host if websocket.client else None, websocket.headers)
     key = f"tuner-ws:{ip}"
     if ctx.limiter.blocked(key, WS_ATTEMPTS_LIMIT, WS_ATTEMPTS_WINDOW):
-        await websocket.close(code=4429)
+        await _close(websocket, 4429)
         return
     # No session cookie means no chance of getting in: refuse before spending a thread hop
     # and DB reads on it. Same cookie the rest of the app signs in with.
@@ -103,14 +111,14 @@ async def tuner_socket(websocket: WebSocket, source_id: int):
         ctx.limiter.hit(key, WS_ATTEMPTS_WINDOW)
         await websocket.accept()
         await websocket.send_text(json.dumps({"t": "error", "detail": "Sign in again to use the tuner.", "fatal": True}))
-        await websocket.close(code=4403)
+        await _close(websocket, 4403)
         return
     allowed = await asyncio.to_thread(_allowed, ctx, websocket, source_id)
     await websocket.accept()
     if isinstance(allowed, str):
         ctx.limiter.hit(key, WS_ATTEMPTS_WINDOW)
         await websocket.send_text(json.dumps({"t": "error", "detail": allowed, "fatal": True}))
-        await websocket.close(code=4403)
+        await _close(websocket, 4403)
         return
     user, key, source_name = allowed
     viewer = None
@@ -121,7 +129,7 @@ async def tuner_socket(websocket: WebSocket, source_id: int):
                                      can_own="tuner" in effective_permissions(user))
         except TunerError as exc:
             await websocket.send_text(json.dumps({"t": "error", "detail": str(exc), "fatal": True}))
-            await websocket.close(code=4429)
+            await _close(websocket, 4429)
             return
         ctx.audit("tuner.opened", user=user, ip=ip, target=source_name)
         await websocket.send_text(json.dumps({"t": "hello", "source": source_name, "you": viewer.id}))
@@ -168,10 +176,7 @@ async def tuner_socket(websocket: WebSocket, source_id: int):
             task.cancel()
         if viewer is not None:
             ctx.tuners.leave(key, viewer)
-        try:
-            await websocket.close()
-        except RuntimeError:
-            pass
+        await _close(websocket)
 
 
 # --- bookmarks ------------------------------------------------------------------------------

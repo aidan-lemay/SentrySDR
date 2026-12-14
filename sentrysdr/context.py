@@ -1065,12 +1065,14 @@ class Context:
                 system, key = self._upload_system(session, target.broadcastify_system_ref)
                 if not server or not key:
                     raise uploaders.UploadError("broadcastify server or system is not configured")
+                session.commit()  # release the pool connection while the network upload runs
                 note = await uploaders.send_broadcastify(self.cfg, client, server, system.system_id, key, recording, target, audio)
             else:
                 ref = target.rdio_system_ref if job.destination == "rdio" else target.clearcut_system_ref
                 system, key = self._upload_system(session, ref)
                 if not server or not key:
                     raise uploaders.UploadError(f"{job.destination} server or system is not configured")
+                session.commit()  # release the pool connection while the upload or conversion runs
                 if job.destination == "rdio":
                     await uploaders.send_rdio(client, server, key, system.system_id, recording, target, audio)
                 else:
@@ -1113,6 +1115,7 @@ class Context:
             groups: dict[tuple[str, int], list[Recording]] = {}
             for recording in waiting:
                 groups.setdefault((recording.clearcut_system, recording.clearcut_talkgroup), []).append(recording)
+            session.commit()  # release the pool connection before waiting on ClearCut
             for (system, talkgroup), recordings in list(groups.items())[:TRANSCRIPT_MAX_LOOKUPS]:
                 try:
                     calls = await uploaders.clearcut_calls(client, server, system, talkgroup)

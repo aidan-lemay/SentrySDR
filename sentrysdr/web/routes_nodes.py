@@ -258,6 +258,8 @@ async def receive_call(
         clean = clean_meta(json.loads(meta), node, db)
     except ValueError as exc:
         raise HTTPException(422, "Invalid call metadata") from exc
+    node_name = node.name
+    db.close()  # the audio upload can be large; don't hold a pool connection for it
     with tempfile.TemporaryDirectory(dir=ctx.cfg.recordings_dir) as tmp:
         path = Path(tmp) / "call.mp3"
         size = 0
@@ -271,7 +273,7 @@ async def receive_call(
             raise HTTPException(422, "Audio is not MP3")
         if shutil.disk_usage(ctx.cfg.recordings_dir).free <= CALL_UPLOAD_RESERVE_BYTES:
             raise HTTPException(507, "Not enough free disk space for another call")
-        created = await asyncio.to_thread(ctx.store_call, clean, path, node.name)
+        created = await asyncio.to_thread(ctx.store_call, clean, path, node_name)
     return {"stored": created, "id": clean["id"]}
 
 
@@ -558,6 +560,13 @@ def clean_peer_manifest(raw) -> list[dict]:
     return clean
 
 
+async def _close_socket(websocket: WebSocket, code: int) -> None:
+    try:
+        await websocket.close(code=code)
+    except (RuntimeError, WebSocketDisconnect):
+        pass
+
+
 @router.websocket("/agent/ws")
 async def agent_socket(websocket: WebSocket):
     ctx: Context = websocket.app.state.ctx
@@ -565,13 +574,13 @@ async def agent_socket(websocket: WebSocket):
         try:
             node = _authenticate(ctx, db, websocket.headers.get("authorization"))
         except HTTPException:
-            await websocket.close(code=4401)
+            await _close_socket(websocket, 4401)
             return
         is_peer, node_id = node.is_peer, node.id
         if is_peer:
             link = db.scalar(select(PeerLink).where(PeerLink.node_id == node.id))
             if link is None or not link.enabled:
-                await websocket.close(code=4403)
+                await _close_socket(websocket, 4403)
                 return
     if is_peer:
         await _peer_socket(ctx, node_id, websocket)

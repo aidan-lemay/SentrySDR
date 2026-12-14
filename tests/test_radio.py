@@ -1869,6 +1869,21 @@ async def test_the_broadcastify_lane_leaves_other_destinations_alone(admin, ctx,
     assert bcfy_job(ctx, call).status == "done"
 
 
+async def test_uploads_do_not_hold_a_database_connection_while_waiting(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    bcfy_recording(ctx, target, tmp_path)
+    checked = []
+
+    async def handler(request):
+        await request.aread()
+        checked.append(ctx.db.kw["bind"].pool.checkedout())
+        return httpx.Response(200, text=f"0 {SIGNED}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await ctx.process_uploads(client, ("broadcastify",))
+    assert checked and set(checked) == {0}
+
+
 async def test_a_hung_clearcut_no_longer_makes_broadcastify_late(admin, ctx, tmp_path):
     """What happened in production: ClearCut timed out on every call, and Broadcastify, queued behind it, refused them all as late."""
     admin.patch("/api/admin/settings", json={"clearcut_server": "https://cc.example.com"})
