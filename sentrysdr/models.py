@@ -487,6 +487,36 @@ class UploadJob(Base):
     next_attempt_at: Mapped[float] = mapped_column(default=now)
     last_error: Mapped[str] = mapped_column(String(500), default="")
     failed_at: Mapped[float | None] = mapped_column(nullable=True)  # when it gave up, for acknowledging failures
+    completed_at: Mapped[float | None] = mapped_column(nullable=True)  # when it finished (done), for upload activity
+
+
+class KeepAliveSchedule(Base):
+    """A fake Broadcastify call sent after a target has had no Broadcastify upload for a while."""
+    __tablename__ = "keepalive_schedules"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    target_id: Mapped[int] = mapped_column(ForeignKey("targets.id", ondelete="CASCADE"), unique=True, index=True)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    interval_seconds: Mapped[int] = mapped_column()
+    audio_rel_path: Mapped[str] = mapped_column(String(255), default="")
+    audio_name: Mapped[str] = mapped_column(String(255), default="")
+    audio_duration: Mapped[float] = mapped_column(default=0.0)
+    audio_size: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[float] = mapped_column(default=now)
+    updated_at: Mapped[float] = mapped_column(default=now)
+    last_sent_at: Mapped[float | None] = mapped_column(nullable=True)
+    next_attempt_at: Mapped[float] = mapped_column(default=0.0)
+    last_error: Mapped[str] = mapped_column(String(500), default="")
+
+
+class KeepAliveFire(Base):
+    """One keep-alive attempt, scheduled or manual, for the admin log."""
+    __tablename__ = "keepalive_fires"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    schedule_id: Mapped[int] = mapped_column(ForeignKey("keepalive_schedules.id", ondelete="CASCADE"), index=True)
+    at: Mapped[float] = mapped_column(default=now, index=True)
+    trigger: Mapped[str] = mapped_column(String(12))  # auto|manual
+    status: Mapped[str] = mapped_column(String(12))  # sent|failed
+    detail: Mapped[str] = mapped_column(String(500), default="")
 
 
 class Setting(Base):

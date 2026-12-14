@@ -1,11 +1,11 @@
 <script>
   import { onMount, tick } from 'svelte';
-  import { ANTENNA_UNITS, RATINGS, DEFAULT_GAIN_DB, formatSize, OTHER_USES, RECORDED_USES, api, formatRange, formatRanges, formatTime, nearestStep } from '../lib.js';
+  import { ANTENNA_UNITS, RATINGS, DEFAULT_GAIN_DB, formatDuration, formatMHz, formatSize, OTHER_USES, RECORDED_USES, api, formatRange, formatRanges, formatTime, nearestStep } from '../lib.js';
   import Notice from '../Notice.svelte';
   import { clearAfter, NOTICE_MS } from '../notice.svelte.js';
   import GainField from '../GainField.svelte';
 
-  const TABS = [['users', 'Users'], ['sources', 'SDR sources'], ['antennas', 'Antennas'], ['nodes', 'Nodes'], ['peerlinks', 'Peer links'], ['peering', 'Peering'], ['bans', 'Bans'], ['audit', 'Audit log'], ['settings', 'Settings'], ['uploads', 'Uploads and feeds'], ['email', 'Email'], ['toneouts', 'Tone-outs'], ['warnings', 'Warnings']];
+  const TABS = [['users', 'Users'], ['sources', 'SDR sources'], ['antennas', 'Antennas'], ['nodes', 'Nodes'], ['peerlinks', 'Peer links'], ['peering', 'Peering'], ['bans', 'Bans'], ['audit', 'Audit log'], ['settings', 'Settings'], ['uploads', 'Uploads and feeds'], ['keepalive', 'Broadcastify keep-alive'], ['email', 'Email'], ['toneouts', 'Tone-outs'], ['warnings', 'Warnings']];
   const MUTE_CHOICES = [['1', '1 hour'], ['4', '4 hours'], ['8', '8 hours'], ['24', '1 day'], ['72', '3 days'], ['168', '1 week'], ['', 'Until I unmute it']];
   const PERMISSIONS = [
     ['listen_live', 'Listen live'], ['listen_recordings', 'Play recordings'], ['download', 'Download'],
@@ -82,6 +82,16 @@
   const formService = $derived(serviceOf(systemForm.service));
   let systemReplies = $state({});
 
+  // --- Broadcastify keep-alive
+  const KEEPALIVE_UNITS = [[1, 'seconds'], [60, 'minutes'], [3600, 'hours'], [86400, 'days']];
+  const blankKeepAlive = () => ({ id: null, target_id: '', interval_value: 1, interval_unit: 3600, enabled: true, audio_name: '' });
+  let keepAliveData = $state({ schedules: [], targets: [], log: [] });
+  let keepAliveForm = $state(blankKeepAlive());
+  let keepAliveFile = null;
+  let keepAliveFileNote = $state('');
+  let keepAliveBusy = $state(false);
+  let keepAliveSending = $state(null);
+
   const unused = $derived(available.filter((item) => !item.defined));
   const pending = $derived(users.filter((user) => user.status === 'pending').length);
 
@@ -114,6 +124,7 @@
     audit: async () => { audit = await api(`admin/audit?limit=200${auditSearch ? `&search=${encodeURIComponent(auditSearch)}` : ''}`); },
     settings: async () => { settings = await api('admin/settings'); systems = await api('admin/upload-systems'); },
     uploads: async () => { settings = await api('admin/settings'); systems = await api('admin/upload-systems'); },
+    keepalive: async () => { keepAliveData = await api('admin/keepalives'); },
     warnings: async () => { warnings = await api('admin/warnings'); },
     toneouts: async () => {
       [toneOuts, toneTables] = await Promise.all([api('admin/tone-outs'), api('tone-tables')]);
@@ -669,6 +680,85 @@
     } catch (failure) {
       systemReplies[system.id] = failure.message;
     }
+  }
+
+  // --- Broadcastify keep-alive
+  const keepAliveUnit = (seconds) => {
+    const exact = [...KEEPALIVE_UNITS].reverse().find(([size]) => seconds % size === 0);
+    return exact ?? [1, 'seconds'];
+  };
+  const keepAliveUnitLabel = (size, count) => {
+    const plural = KEEPALIVE_UNITS.find(([value]) => value === size)?.[1] ?? 'seconds';
+    return count === 1 ? plural.replace(/s$/, '') : plural;
+  };
+  const describeInterval = (seconds) => {
+    const [size, plural] = keepAliveUnit(seconds);
+    const count = seconds / size;
+    return `${count} ${keepAliveUnitLabel(size, count)}`;
+  };
+  const keepAliveFileChanged = (event) => {
+    keepAliveFile = event.target.files?.[0] ?? null;
+    keepAliveFileNote = keepAliveFile?.name ?? keepAliveForm.audio_name ?? '';
+  };
+  const cancelKeepAlive = () => {
+    keepAliveForm = blankKeepAlive();
+    keepAliveFile = null;
+    keepAliveFileNote = '';
+  };
+  function editKeepAlive(schedule) {
+    const [size] = keepAliveUnit(schedule.interval_seconds);
+    keepAliveForm = {
+      id: schedule.id, target_id: schedule.target_id, interval_value: schedule.interval_seconds / size,
+      interval_unit: size, enabled: schedule.enabled, audio_name: schedule.audio_name,
+    };
+    keepAliveFile = null;
+    keepAliveFileNote = schedule.audio_name;
+  }
+  async function refreshKeepAlive() {
+    try {
+      keepAliveData = await api('admin/keepalives');
+    } catch (failure) {
+      error = failure.message;
+    }
+  }
+  async function saveKeepAlive(event) {
+    event.preventDefault();
+    const seconds = Math.round(Number(keepAliveForm.interval_value) * Number(keepAliveForm.interval_unit));
+    if (!Number.isFinite(seconds) || seconds < 60) {
+      error = 'The interval must be at least one minute.';
+      return;
+    }
+    if (!keepAliveForm.id && !keepAliveFile) {
+      error = 'Choose an MP3 file.';
+      return;
+    }
+    const form = new FormData();
+    form.append('target_id', String(keepAliveForm.target_id));
+    form.append('interval_seconds', String(seconds));
+    form.append('enabled', keepAliveForm.enabled ? 'true' : 'false');
+    if (keepAliveFile) form.append('audio', keepAliveFile);
+    keepAliveBusy = true;
+    const path = keepAliveForm.id ? `admin/keepalives/${keepAliveForm.id}` : 'admin/keepalives';
+    const done = await run(() => api(path, { method: keepAliveForm.id ? 'PUT' : 'POST', body: form }),
+      keepAliveForm.id ? 'Keep-alive saved.' : 'Keep-alive added.');
+    keepAliveBusy = false;
+    if (done) {
+      cancelKeepAlive();
+      await refreshKeepAlive();
+    }
+  }
+  async function removeKeepAlive(schedule) {
+    if (!confirm(`Remove the keep-alive for ${schedule.target_name}? Its MP3 file is deleted.`)) return;
+    if (await run(() => api(`admin/keepalives/${schedule.id}`, { method: 'DELETE' }), 'Keep-alive removed.')) {
+      await refreshKeepAlive();
+    }
+  }
+  async function sendKeepAlive(schedule) {
+    if (!confirm(`Send a fake call for ${schedule.target_name} to Broadcastify now?`)) return;
+    keepAliveSending = schedule.id;
+    await run(() => api(`admin/keepalives/${schedule.id}/send`, { method: 'POST' }), 'Fake call sent to Broadcastify.');
+    keepAliveSending = null;
+    await refreshKeepAlive();
   }
 
   const statusClass = (status) => ({ active: 'st-ok', pending: 'st-warn', denied: 'st-bad', disabled: 'st-bad', revoked: 'st-bad' }[status] ?? '');
@@ -1463,6 +1553,89 @@
         <button type="button" onclick={exportToneOuts}>Export {toneTable?.name ?? 'table'}</button></div>
     </fieldset>
   </form>
+{/if}
+
+{#if tab === 'keepalive'}
+  <p class="small">Broadcastify keeps a node active only while calls keep arriving. This sends a fake call from a target when its last Broadcastify upload — real or fake — is older than the interval. Fake calls don't appear under Recordings or the upload list.</p>
+  <form onsubmit={saveKeepAlive}>
+    <fieldset>
+      <legend>{keepAliveForm.id ? 'Edit keep-alive' : 'Add a keep-alive'}</legend>
+      <label class="field"><span>Target channel</span>
+        <select bind:value={keepAliveForm.target_id} required>
+          <option value="">Choose a target</option>
+          {#each keepAliveData.targets as target (target.id)}
+            <option value={target.id}>{target.name} — {formatMHz(target.frequency_hz)} (slot {target.broadcastify_slot})</option>
+          {/each}
+        </select>
+        {#if !keepAliveData.targets.length}<span class="hint">Enable Broadcastify uploads on an audio target first.</span>{/if}
+      </label>
+      <div class="field"><span>After inactivity</span>
+        <div style="display:flex; gap:.5rem; align-items:center">
+          <input type="number" min="1" step="1" bind:value={keepAliveForm.interval_value} required style="width:8rem" />
+          <select bind:value={keepAliveForm.interval_unit}>
+            {#each KEEPALIVE_UNITS as [value, label] (value)}<option value={value}>{label}</option>{/each}
+          </select>
+        </div>
+        <span class="hint">Minimum one minute. The timer resets after every upload to Broadcastify, real or fake.</span>
+      </div>
+      <label class="field"><span>MP3 file{keepAliveForm.id ? ' (leave blank to keep the current file)' : ''}</span>
+        <input type="file" accept=".mp3,audio/mpeg" onchange={keepAliveFileChanged} />
+        <span class="hint">{keepAliveFileNote || 'No file chosen'} — up to 900 KB</span>
+      </label>
+      <div class="field"><span>Status</span><label class="tick"><input type="checkbox" bind:checked={keepAliveForm.enabled} /> Enabled</label></div>
+      <div class="buttons form-buttons"><button class="main" disabled={keepAliveBusy}>{keepAliveForm.id ? 'Save keep-alive' : 'Add keep-alive'}</button>
+        {#if keepAliveForm.id}<button type="button" onclick={cancelKeepAlive}>Cancel</button>{/if}
+      </div>
+    </fieldset>
+  </form>
+  <h3>Schedules</h3>
+  {#if !keepAliveData.schedules.length}
+    <p class="small">No keep-alive schedules yet.</p>
+  {/if}
+  {#each keepAliveData.schedules as schedule (schedule.id)}
+    <div class="small" style="margin:.5rem 0 .75rem">
+      <strong>{schedule.target_name || `Target ${schedule.target_id}`}</strong>
+      {#if schedule.target_frequency_hz != null}· {formatMHz(schedule.target_frequency_hz)}{/if}
+      {#if schedule.target_slot != null}· slot {schedule.target_slot}{/if}
+      · every {describeInterval(schedule.interval_seconds)}
+      {#if !schedule.enabled}<span class="st-warn">· disabled</span>{/if}
+      {#if !schedule.target_eligible}<span class="st-bad">· target isn't set to upload to Broadcastify</span>{/if}
+      <div>Audio: {schedule.audio_name} ({formatDuration(schedule.audio_duration)}, {formatSize(schedule.audio_size)})</div>
+      <div>Last Broadcastify upload:
+        {#if schedule.last_upload}
+          <strong>{schedule.last_upload.kind === 'fake' ? 'fake keep-alive' : 'genuine call'}</strong> at {formatTime(schedule.last_upload.at)}
+        {:else}
+          none yet
+        {/if}
+        {#if schedule.enabled && schedule.next_due_at} · next due {formatTime(schedule.next_due_at)}{/if}
+      </div>
+      {#if schedule.last_error}<div class="st-bad">Last error: {schedule.last_error}</div>{/if}
+      <div class="buttons" style="margin:.25rem 0">
+        <button type="button" onclick={() => editKeepAlive(schedule)}>Edit</button>
+        <button type="button" disabled={keepAliveSending === schedule.id} onclick={() => sendKeepAlive(schedule)}>{keepAliveSending === schedule.id ? 'Sending...' : 'Send now'}</button>
+        <button type="button" onclick={() => removeKeepAlive(schedule)}>Remove</button>
+      </div>
+    </div>
+  {/each}
+  <h3>Keep-alive log</h3>
+  {#if keepAliveData.log.length}
+    <table class="table">
+      <thead><tr><th>When</th><th>Target</th><th>Trigger</th><th>Result</th><th>Detail</th></tr></thead>
+      <tbody>
+        {#each keepAliveData.log as event (event.id)}
+          <tr>
+            <td>{formatTime(event.at)}</td>
+            <td>{event.target_name}</td>
+            <td>{event.trigger === 'manual' ? 'Manual' : 'Scheduled'}</td>
+            <td class={event.status === 'sent' ? 'st-ok' : 'st-bad'}>{event.status === 'sent' ? 'Sent' : 'Failed'}</td>
+            <td>{event.detail || ''}</td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  {:else}
+    <p class="small">No keep-alive calls fired yet.</p>
+  {/if}
 {/if}
 
 {#if tab === 'warnings'}

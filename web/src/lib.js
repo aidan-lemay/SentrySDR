@@ -15,16 +15,17 @@ export function setSignedOutHandler(handler) {
 
 export async function api(path, { method = 'GET', body, headers = {} } = {}) {
   let response;
+  const form = body instanceof FormData;
   try {
     response = await fetch(`api/${path}`, {
       method,
       credentials: 'same-origin',
       headers: {
         'X-SentrySDR': '1',
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(body !== undefined && !form ? { 'Content-Type': 'application/json' } : {}),
         ...headers,
       },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: body === undefined ? undefined : form ? body : JSON.stringify(body),
     });
   } catch {
     throw new ApiError(0, 'Can’t reach the server. Check your connection.');

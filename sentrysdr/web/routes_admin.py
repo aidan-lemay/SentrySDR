@@ -1,6 +1,8 @@
 """Administrator routes: users, bans, audit log, settings."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import ipaddress
 import re
 import os
@@ -10,19 +12,20 @@ import sqlite3
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, or_, select, update
 
-from .. import acars, health, notify, security, toneouts, uploaders
+from .. import acars, health, keepalive, notify, security, toneouts, uploaders
 from ..context import SECRET_SETTINGS, SETTING_DEFAULTS
 from ..config import SERIAL_RE
-from ..models import AuditLog, Ban, Node, PeerLink, ToneOut, ToneTable, UploadSystem, Target, User, UserSession, UserWatch
+from ..models import AuditLog, Ban, KeepAliveFire, KeepAliveSchedule, Node, PeerLink, ToneOut, ToneTable, UploadSystem, Target, User, UserSession, UserWatch
 from .deps import ALL_PERMISSIONS, admin_user, ctx_of, effective_permissions, get_db, ip_of
 from .routes_account import check_new_password, confirm_password, normalize_email, revoke_sessions
 
@@ -727,6 +730,238 @@ def update_peer_link(link_id: int, body: PeerLinkBody, request: Request,
     ctx.restart_peer_links_soon()
     ctx.audit("peer_link.updated", user=admin, ip=ip_of(request), target=link.name)
     return peer_link_view(link)
+
+
+# --- Broadcastify keep-alive -------------------------------------------------
+def _keepalive_target(db, target_id: int) -> Target:
+    target = db.get(Target, target_id)
+    if target is None:
+        raise HTTPException(404, "Target not found")
+    if target.kind != "audio":
+        raise HTTPException(422, "Keep-alive needs an audio target")
+    if not target.broadcastify_enabled or target.broadcastify_system_ref is None or target.broadcastify_slot is None:
+        raise HTTPException(422, "Choose a target that uploads to Broadcastify")
+    system = db.get(UploadSystem, target.broadcastify_system_ref)
+    if system is None or system.kind != "broadcastify":
+        raise HTTPException(422, "The target's Broadcastify system no longer exists")
+    return target
+
+
+def _keepalive_interval(value: int) -> int:
+    if not keepalive.MIN_INTERVAL_SECONDS <= value <= keepalive.MAX_INTERVAL_SECONDS:
+        raise HTTPException(
+            422, f"The interval must be between {keepalive.MIN_INTERVAL_SECONDS // 60} minutes and "
+                 f"{keepalive.MAX_INTERVAL_SECONDS // 86400} days")
+    return value
+
+
+def _keepalive_view(db, schedule: KeepAliveSchedule) -> dict:
+    target = db.get(Target, schedule.target_id)
+    last = keepalive.last_upload(db, schedule)
+    return {
+        "id": schedule.id, "target_id": schedule.target_id,
+        "target_name": target.name if target else "",
+        "target_frequency_hz": target.frequency_hz if target else None,
+        "target_slot": target.broadcastify_slot if target else None,
+        "target_eligible": bool(
+            target and target.kind == "audio" and target.broadcastify_enabled
+            and target.broadcastify_system_ref is not None and target.broadcastify_slot is not None),
+        "enabled": bool(schedule.enabled), "interval_seconds": schedule.interval_seconds,
+        "audio_name": schedule.audio_name, "audio_size": schedule.audio_size,
+        "audio_duration": schedule.audio_duration,
+        "last_sent_at": schedule.last_sent_at, "last_error": schedule.last_error,
+        "next_attempt_at": schedule.next_attempt_at, "last_upload": last,
+        "next_due_at": keepalive.next_due_at(db, schedule) if schedule.enabled else None,
+    }
+
+
+def _keepalive_payload(db) -> dict:
+    targets = db.scalars(select(Target).where(
+        Target.kind == "audio", Target.broadcastify_enabled.is_(True),
+        Target.broadcastify_system_ref.is_not(None), Target.broadcastify_slot.is_not(None),
+    ).order_by(Target.name)).all()
+    schedules = db.scalars(select(KeepAliveSchedule).order_by(KeepAliveSchedule.id)).all()
+    rows = db.execute(
+        select(KeepAliveFire, KeepAliveSchedule.target_id, Target.name)
+        .join(KeepAliveSchedule, KeepAliveSchedule.id == KeepAliveFire.schedule_id)
+        .join(Target, Target.id == KeepAliveSchedule.target_id)
+        .order_by(KeepAliveFire.at.desc(), KeepAliveFire.id.desc()).limit(keepalive.LOG_LIMIT)
+    ).all()
+    return {
+        "schedules": [_keepalive_view(db, schedule) for schedule in schedules],
+        "targets": [
+            {"id": target.id, "name": target.name, "frequency_hz": target.frequency_hz,
+             "broadcastify_slot": target.broadcastify_slot}
+            for target in targets
+        ],
+        "log": [
+            {"id": fire.id, "schedule_id": fire.schedule_id, "target_id": target_id, "target_name": name,
+             "at": fire.at, "trigger": fire.trigger, "status": fire.status, "detail": fire.detail}
+            for fire, target_id, name in rows
+        ],
+    }
+
+
+async def _save_keepalive_audio(ctx, upload: UploadFile) -> tuple[str, str, float, int]:
+    directory = keepalive.audio_dir(ctx.cfg)
+    directory.mkdir(parents=True, exist_ok=True)
+    incoming = directory / f".incoming-{uuid.uuid4().hex}"
+    size = 0
+    try:
+        with incoming.open("wb") as handle:
+            while chunk := await upload.read(1 << 20):
+                size += len(chunk)
+                if size > keepalive.MAX_AUDIO_BYTES:
+                    raise HTTPException(413, f"Keep-alive audio must be at most {keepalive.MAX_AUDIO_BYTES // 1000} KB")
+                await asyncio.to_thread(handle.write, chunk)
+        if size == 0:
+            raise HTTPException(422, "The MP3 file is empty")
+        try:
+            duration = await asyncio.to_thread(keepalive.probe_mp3, ctx.cfg, incoming)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        final = directory / f"{uuid.uuid4().hex}.mp3"
+        await asyncio.to_thread(incoming.replace, final)
+        original = Path((upload.filename or "audio.mp3").replace("\\", "/")).name[:255] or "audio.mp3"
+        return final.name, original, duration, size
+    except BaseException:
+        with contextlib.suppress(OSError):
+            incoming.unlink()
+        raise
+
+
+@router.get("/keepalives")
+def list_keepalives(request: Request):
+    ctx = ctx_of(request)
+    with ctx.db() as session:
+        return _keepalive_payload(session)
+
+
+@router.post("/keepalives", status_code=201)
+async def create_keepalive(
+    request: Request, target_id: int = Form(...), interval_seconds: int = Form(...),
+    enabled: bool = Form(True), audio: UploadFile | None = File(default=None),
+    admin: User = Depends(admin_user),
+):
+    ctx = ctx_of(request)
+    _keepalive_interval(interval_seconds)
+    if audio is None or not audio.filename:
+        raise HTTPException(422, "Choose an MP3 file")
+    with ctx.db() as session:
+        target = _keepalive_target(session, target_id)
+        if session.scalar(select(KeepAliveSchedule.id).where(KeepAliveSchedule.target_id == target_id)) is not None:
+            raise HTTPException(409, "This target already has a keep-alive schedule")
+        target_name = target.name
+    rel_path, audio_name, duration, size = await _save_keepalive_audio(ctx, audio)
+    try:
+        with ctx.db() as session:
+            _keepalive_target(session, target_id)
+            if session.scalar(select(KeepAliveSchedule.id).where(KeepAliveSchedule.target_id == target_id)) is not None:
+                raise HTTPException(409, "This target already has a keep-alive schedule")
+            now = time.time()
+            schedule = KeepAliveSchedule(
+                target_id=target_id, enabled=enabled, interval_seconds=interval_seconds,
+                audio_rel_path=rel_path, audio_name=audio_name, audio_duration=duration, audio_size=size,
+                created_at=now, updated_at=now, last_sent_at=None, next_attempt_at=0.0, last_error="",
+            )
+            session.add(schedule)
+            session.commit()
+            schedule_id = schedule.id
+            target_name = session.get(Target, target_id).name
+    except BaseException:
+        keepalive.remove_audio(ctx.cfg, rel_path)
+        raise
+    ctx.audit("keepalive.created", user=admin, ip=ip_of(request), target=target_name,
+              details={"interval_seconds": interval_seconds, "enabled": enabled})
+    with ctx.db() as session:
+        return _keepalive_view(session, session.get(KeepAliveSchedule, schedule_id))
+
+
+@router.put("/keepalives/{schedule_id}")
+async def update_keepalive(
+    schedule_id: int, request: Request, target_id: int = Form(...), interval_seconds: int = Form(...),
+    enabled: bool = Form(True), audio: UploadFile | None = File(default=None),
+    admin: User = Depends(admin_user),
+):
+    ctx = ctx_of(request)
+    _keepalive_interval(interval_seconds)
+    with ctx.db() as session:
+        schedule = session.get(KeepAliveSchedule, schedule_id)
+        if schedule is None:
+            raise HTTPException(404, "Keep-alive schedule not found")
+        target = _keepalive_target(session, target_id)
+        if session.scalar(select(KeepAliveSchedule.id).where(
+            KeepAliveSchedule.target_id == target_id, KeepAliveSchedule.id != schedule_id)) is not None:
+            raise HTTPException(409, "This target already has a keep-alive schedule")
+        old_rel, old_target, old_interval, old_enabled = (
+            schedule.audio_rel_path, schedule.target_id, schedule.interval_seconds, bool(schedule.enabled))
+        target_name = target.name
+    new_audio = await _save_keepalive_audio(ctx, audio) if audio is not None and audio.filename else None
+    try:
+        with ctx.db() as session:
+            schedule = session.get(KeepAliveSchedule, schedule_id)
+            if schedule is None:
+                raise HTTPException(404, "Keep-alive schedule not found")
+            _keepalive_target(session, target_id)
+            if session.scalar(select(KeepAliveSchedule.id).where(
+                KeepAliveSchedule.target_id == target_id, KeepAliveSchedule.id != schedule_id)) is not None:
+                raise HTTPException(409, "This target already has a keep-alive schedule")
+            schedule.target_id = target_id
+            schedule.interval_seconds = interval_seconds
+            schedule.enabled = enabled
+            schedule.updated_at = time.time()
+            if target_id != old_target:
+                schedule.last_sent_at, schedule.last_error = None, ""
+                session.execute(delete(KeepAliveFire).where(KeepAliveFire.schedule_id == schedule_id))
+            if target_id != old_target or interval_seconds != old_interval or (enabled and not old_enabled):
+                schedule.next_attempt_at = 0.0
+            if new_audio:
+                schedule.audio_rel_path, schedule.audio_name, schedule.audio_duration, schedule.audio_size = new_audio
+            session.commit()
+            target_name = session.get(Target, target_id).name
+        if new_audio and old_rel:
+            keepalive.remove_audio(ctx.cfg, old_rel)
+    except BaseException:
+        if new_audio:
+            keepalive.remove_audio(ctx.cfg, new_audio[0])
+        raise
+    ctx.audit("keepalive.updated", user=admin, ip=ip_of(request), target=target_name,
+              details={"interval_seconds": interval_seconds, "enabled": enabled, "audio_changed": bool(new_audio)})
+    with ctx.db() as session:
+        return _keepalive_view(session, session.get(KeepAliveSchedule, schedule_id))
+
+
+@router.delete("/keepalives/{schedule_id}")
+def delete_keepalive(schedule_id: int, request: Request, admin: User = Depends(admin_user)):
+    ctx = ctx_of(request)
+    with ctx.db() as session:
+        schedule = session.get(KeepAliveSchedule, schedule_id)
+        if schedule is None:
+            raise HTTPException(404, "Keep-alive schedule not found")
+        target = session.get(Target, schedule.target_id)
+        target_name, rel_path = (target.name if target else ""), schedule.audio_rel_path
+        session.delete(schedule)
+        session.commit()
+    keepalive.remove_audio(ctx.cfg, rel_path)
+    ctx.audit("keepalive.deleted", user=admin, ip=ip_of(request), target=target_name)
+    return {"detail": "Deleted"}
+
+
+@router.post("/keepalives/{schedule_id}/send")
+async def send_keepalive_now(schedule_id: int, request: Request, admin: User = Depends(admin_user)):
+    ctx = ctx_of(request)
+    with ctx.db() as session:
+        schedule = session.get(KeepAliveSchedule, schedule_id)
+        if schedule is None:
+            raise HTTPException(404, "Keep-alive schedule not found")
+        target = session.get(Target, schedule.target_id)
+        target_name = target.name if target else ""
+    ok, detail = await ctx.send_keepalive(schedule_id, "manual")
+    ctx.audit("keepalive.triggered", user=admin, ip=ip_of(request), target=target_name,
+              details={"ok": ok, "detail": detail[:200]})
+    if not ok:
+        raise HTTPException(502, detail[:400] or "Couldn't send the keep-alive call")
+    return {"detail": detail}
 
 
 # --- backup ----------------------------------------------------------------
