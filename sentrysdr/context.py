@@ -92,10 +92,10 @@ def clean_track_items(items, strict: bool = True) -> list[dict]:
         return []
     return [clean_track_value(item, 0, strict) for item in items[:MAX_TRACK_ITEMS] if isinstance(item, dict)]
 UPLOAD_MAX_ATTEMPTS = 12
-BROADCASTIFY_RETRY_SECONDS = 10
-# Broadcastify refuses a call this long after it started ("REJECTED-CALL-SKEW-TOO-LONG"): 63 seconds
-# was refused in production. Past this, sending would only waste the attempt.
-BROADCASTIFY_LATE_SECONDS = 58
+BROADCASTIFY_RETRY_SECONDS = 2
+# Broadcastify compares the call's end with its clock and refuses anything more than 15 seconds off
+# ("REJECTED-CALL-SKEW-TOO-LONG"). Past this, sending would only waste the attempt.
+BROADCASTIFY_LATE_SECONDS = 15
 BROADCASTIFY_AT_ONCE = 3  # calls sent together, so one slow reply doesn't make the next late
 UPLOAD_LANES = ("broadcastify", "clearcut", "rdio")
 DUPLICATE_UPLOAD_NOTE = "Skipped: another SDR on this channel already recorded this call."
@@ -1035,7 +1035,7 @@ class Context:
         if job.attempts >= UPLOAD_MAX_ATTEMPTS:
             job.status, job.failed_at = "failed", time.time()
         elif job.destination == "broadcastify":
-            # Broadcastify refuses calls that arrive late: 64 seconds was already too long.
+            # Broadcastify refuses calls that arrive late, so retry before its 15 second window closes.
             job.next_attempt_at = time.time() + BROADCASTIFY_RETRY_SECONDS
         else:
             job.next_attempt_at = time.time() + min(30 * 2 ** job.attempts, 3600)
@@ -1058,10 +1058,10 @@ class Context:
         try:
             server = self.get_setting(f"{job.destination}_server")
             if job.destination == "broadcastify":
-                late = time.time() - (recording.ended_at - recording.duration)
+                late = time.time() - recording.ended_at
                 if late > BROADCASTIFY_LATE_SECONDS:
                     raise uploaders.UploadRejected(
-                        f"Too late for Broadcastify: {late:.0f} seconds after the call started, and it only takes calls within about a minute. Not sent.")
+                        f"Too late for Broadcastify: {late:.0f} seconds after the call ended, and it only takes calls within 15 seconds. Not sent.")
                 system, key = self._upload_system(session, target.broadcastify_system_ref)
                 if not server or not key:
                     raise uploaders.UploadError("broadcastify server or system is not configured")
