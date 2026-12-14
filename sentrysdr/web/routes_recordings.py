@@ -130,7 +130,10 @@ def _file(request: Request, recording: Recording):
 
 @router.get("/{recording_id}/audio")
 def play(recording_id: str, request: Request, _user: User = Depends(require("listen_recordings")), db=Depends(get_db)):
-    return FileResponse(_file(request, _get(db, recording_id)), media_type="audio/mpeg",
+    recording = _get(db, recording_id)
+    path = _file(request, recording)
+    db.close()  # don't hold a pool connection while a browser streams the file
+    return FileResponse(path, media_type="audio/mpeg",
                         headers={"Cache-Control": "private, max-age=3600"})
 
 
@@ -138,8 +141,10 @@ def play(recording_id: str, request: Request, _user: User = Depends(require("lis
 def download(recording_id: str, request: Request, user: User = Depends(require("download")), db=Depends(get_db)):
     recording = _get(db, recording_id)
     path = _file(request, recording)
+    filename = f"sentrysdr-{recording.id}.mp3"
     ctx_of(request).audit("recording.downloaded", user=user, ip=ip_of(request), target=recording.id)
-    return FileResponse(path, media_type="audio/mpeg", filename=f"sentrysdr-{recording.id}.mp3")
+    db.close()  # the file send can take a while; free the connection first
+    return FileResponse(path, media_type="audio/mpeg", filename=filename)
 
 
 class ProtectBody(BaseModel):
@@ -172,6 +177,7 @@ async def transcribe(recording_id: str, request: Request, user: User = Depends(r
     if ctx.limiter.blocked(key, TRANSCRIBE_LIMIT, TRANSCRIBE_WINDOW):
         raise HTTPException(429, "Too many transcript requests. Try again later.")
     ctx.limiter.hit(key, TRANSCRIBE_WINDOW)
+    db.commit()  # don't hold a pool connection through ClearCut's replies
     try:
         async with httpx.AsyncClient(transport=ctx.http_transport, follow_redirects=False) as client:
             call_id = recording.clearcut_call_id
@@ -182,6 +188,7 @@ async def transcribe(recording_id: str, request: Request, user: User = Depends(r
                     raise HTTPException(409, "ClearCut isn't listing this call yet. Try again shortly.")
                 call_id = str(match["id"])[:64]
                 recording.clearcut_call_id = call_id
+                db.commit()
             call = await uploaders.clearcut_transcribe(client, server, call_id)
     except (uploaders.UploadError, httpx.HTTPError) as exc:
         raise HTTPException(502, "ClearCut couldn't transcribe this call right now") from exc
