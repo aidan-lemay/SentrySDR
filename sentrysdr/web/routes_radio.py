@@ -13,11 +13,11 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 
-from .. import emergencies, aio, capabilities, coverage, feeds, pipelines, schedule, subaudible
+from .. import emergencies, aio, capabilities, coverage, feeds, keepalive, pipelines, schedule, subaudible
 from ..config import SERIAL_RE
 from ..context import Context
 from ..engine import MeasureError
-from ..models import ANTENNA_UNITS, Antenna, ToneTable, UploadSystem, Node, Recorder, SdrProfile, Source, Target, User, free_rtl_tcp_port, now
+from ..models import ANTENNA_UNITS, Antenna, KeepAliveSchedule, ToneTable, UploadSystem, Node, Recorder, SdrProfile, Source, Target, User, free_rtl_tcp_port, now
 from .deps import _current_session, admin_user, ctx_of, current_user, effective_permissions, get_db, ip_of, require
 from .routes_messages import annotate_aircraft
 
@@ -634,8 +634,12 @@ def delete_target(target_id: int, request: Request, user: User = Depends(require
         raise HTTPException(403, "A locked recorder uses this target. Ask an administrator.")
     _refuse_rtl_tcp(user, target)
     name = target.name
+    audio = [schedule.audio_rel_path for schedule in db.scalars(
+        select(KeepAliveSchedule).where(KeepAliveSchedule.target_id == target_id))]
     db.delete(target)
     db.commit()
+    for rel_path in audio:
+        keepalive.remove_audio(ctx.cfg, rel_path)
     ctx.audit("target.deleted", user=user, ip=ip_of(request), target=name)
     ctx.kick()
     return {"detail": "Deleted"}

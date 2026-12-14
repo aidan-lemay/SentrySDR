@@ -19,10 +19,10 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from sentrysdr import capabilities, feeds, pipelines, schedule, sdr, uploaders
+from sentrysdr import capabilities, feeds, keepalive, pipelines, schedule, sdr, uploaders
 from sentrysdr.context import BROADCASTIFY_RETRY_SECONDS, UPLOAD_MAX_ATTEMPTS, Context
 from sentrysdr.engine import MeasureError, VolumeControl, merge_ais_message
-from sentrysdr.models import AcarsMessage, Antenna, AuditLog, UploadSystem, Node, Recorder, Recording, SdrProfile, Source, Target, UploadJob, make_session_factory
+from sentrysdr.models import AcarsMessage, Antenna, AuditLog, UploadSystem, KeepAliveFire, KeepAliveSchedule, Node, Recorder, Recording, SdrProfile, Source, Target, UploadJob, make_session_factory
 
 from .conftest import ADMIN_EMAIL, PASSWORD, add_user, client_for
 
@@ -1944,6 +1944,131 @@ async def test_other_uploads_still_back_off_slowly(admin, ctx, tmp_path):
     with ctx.db() as session:
         job = session.scalar(select(UploadJob).where(UploadJob.recording_id == call))
     assert job.destination == "rdio" and job.next_attempt_at - time.time() > 30
+
+
+# --- Broadcastify keep-alive -------------------------------------------------
+def mp3_bytes(tmp_path, seconds=1.0) -> bytes:
+    path = tmp_path / f"{uuid.uuid4().hex}.mp3"
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+                    "-ar", "16000", "-ac", "1", str(path)], check=True)
+    return path.read_bytes()
+
+
+def make_keepalive(admin, target_id, tmp_path, interval=3600, enabled=True, audio=None):
+    return admin.post("/api/admin/keepalives", data={
+        "target_id": str(target_id), "interval_seconds": str(interval), "enabled": "true" if enabled else "false",
+    }, files={"audio": ("tone.mp3", audio if audio is not None else mp3_bytes(tmp_path), "audio/mpeg")})
+
+
+def make_schedule_due(ctx, schedule_id, when):
+    with ctx.db() as session:
+        schedule = session.get(KeepAliveSchedule, schedule_id)
+        schedule.created_at = when
+        schedule.next_attempt_at = 0.0
+        session.commit()
+
+
+def test_keepalive_admin_only(admin, ctx, app, tmp_path):
+    _, target = bcfy_target(admin)
+    add_user(ctx, "op@example.com", role="operator")
+    operator = client_for(app, "op@example.com")
+    assert operator.get("/api/admin/keepalives").status_code == 403
+    assert operator.post("/api/admin/keepalives", data={"target_id": str(target), "interval_seconds": "3600"},
+                         files={"audio": ("tone.mp3", mp3_bytes(tmp_path), "audio/mpeg")}).status_code == 403
+    assert client_for(app).get("/api/admin/keepalives").status_code == 401
+
+
+def test_keepalive_upload_validation_and_cleanup(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    plain = admin.post("/api/targets", json={"name": "Plain", "frequency_hz": 441_000_000, "modulation": "nfm"}).json()["id"]
+    assert make_keepalive(admin, plain, tmp_path).status_code == 422
+    assert make_keepalive(admin, target, tmp_path, interval=30).status_code == 422
+    assert admin.post("/api/admin/keepalives", data={"target_id": str(target), "interval_seconds": "3600"},
+                      files={"audio": ("bad.mp3", b"not audio", "audio/mpeg")}).status_code == 422
+    assert admin.get("/api/admin/keepalives").json()["schedules"] == []
+
+    created = make_keepalive(admin, target, tmp_path, interval=5400)
+    assert created.status_code == 201, created.text
+    schedule = created.json()
+    assert schedule["interval_seconds"] == 5400 and schedule["audio_duration"] == 1.0
+    assert schedule["target_eligible"] and schedule["last_upload"] is None
+    assert make_keepalive(admin, target, tmp_path).status_code == 409
+
+    with ctx.db() as session:
+        rel = session.get(KeepAliveSchedule, schedule["id"]).audio_rel_path
+    stored = keepalive.audio_path(ctx.cfg, rel)
+    assert stored and stored.is_file()
+
+    # Editing without a new file keeps the stored audio.
+    updated = admin.put(f"/api/admin/keepalives/{schedule['id']}", data={
+        "target_id": str(target), "interval_seconds": "7200", "enabled": "false",
+    })
+    assert updated.status_code == 200 and updated.json()["enabled"] is False and updated.json()["interval_seconds"] == 7200
+    assert stored.is_file()
+
+    assert admin.delete(f"/api/admin/keepalives/{schedule['id']}").status_code == 200
+    assert not stored.exists()
+
+
+async def test_keepalive_fires_after_inactivity_and_resets(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin, slot=3)
+    created = make_keepalive(admin, target, tmp_path, interval=3600)
+    assert created.status_code == 201, created.text
+    schedule_id = created.json()["id"]
+    make_schedule_due(ctx, schedule_id, time.time() - 3601)
+    seen = []
+    ctx.http_transport = bcfy_transport(seen)
+    assert await ctx.run_keepalives() == 1
+    assert len(seen) == 2 and seen[0].method == "POST" and seen[1].method == "PUT"
+    fields = form_fields(seen[0])
+    assert fields["systemId"]["body"] == "4242"
+    assert json.loads(fields["metadata"]["body"])["talkgroup"] == 3
+    with ctx.db() as session:
+        schedule = session.get(KeepAliveSchedule, schedule_id)
+        assert schedule.last_sent_at and schedule.last_error == ""
+        assert session.query(Recording).count() == 0 and session.query(UploadJob).count() == 0
+        fire = session.scalar(select(KeepAliveFire).where(KeepAliveFire.schedule_id == schedule_id))
+        assert fire.trigger == "auto" and fire.status == "sent"
+    listing = admin.get("/api/admin/keepalives").json()
+    assert listing["schedules"][0]["last_upload"]["kind"] == "fake"
+    assert listing["log"][0]["trigger"] == "auto" and listing["log"][0]["status"] == "sent"
+    assert await ctx.run_keepalives() == 0  # the fake send reset the timer
+
+
+async def test_genuine_broadcastify_upload_resets_keepalive(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    schedule_id = make_keepalive(admin, target, tmp_path, interval=3600).json()["id"]
+    make_schedule_due(ctx, schedule_id, time.time() - 7200)
+    bcfy_recording(ctx, target, tmp_path, started=time.time() - 5, duration=2)
+    seen = []
+    await run_bcfy(ctx, seen)
+    assert len(seen) == 2
+    with ctx.db() as session:
+        job = session.scalar(select(UploadJob).where(UploadJob.destination == "broadcastify"))
+        assert job.status == "done" and job.completed_at is not None
+    assert await ctx.run_keepalives() == 0
+    listing = admin.get("/api/admin/keepalives").json()
+    assert listing["schedules"][0]["last_upload"]["kind"] == "genuine"
+    assert listing["log"] == []
+
+
+async def test_keepalive_manual_trigger_and_failure(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    schedule_id = make_keepalive(admin, target, tmp_path).json()["id"]
+    seen = []
+    ctx.http_transport = bcfy_transport(seen)
+    reply = admin.post(f"/api/admin/keepalives/{schedule_id}/send")
+    assert reply.status_code == 200 and "Sent" in reply.json()["detail"]
+    listing = admin.get("/api/admin/keepalives").json()
+    assert listing["log"][0]["trigger"] == "manual" and listing["log"][0]["status"] == "sent"
+    assert listing["schedules"][0]["last_upload"]["kind"] == "fake"
+
+    ctx.http_transport = bcfy_transport([], reply="1 Invalid-API-Key")
+    rejected = admin.post(f"/api/admin/keepalives/{schedule_id}/send")
+    assert rejected.status_code == 502 and "Invalid-API-Key" in rejected.text
+    listing = admin.get("/api/admin/keepalives").json()
+    assert listing["log"][0]["trigger"] == "manual" and listing["log"][0]["status"] == "failed"
+    assert "Invalid-API-Key" in listing["schedules"][0]["last_error"]
 
 
 # --- ACARS --------------------------------------------------------------------

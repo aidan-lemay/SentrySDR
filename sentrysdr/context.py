@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from types import SimpleNamespace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,12 +23,12 @@ import httpx
 from sqlalchemy import delete, func, or_, select
 
 from . import aio
-from . import BUILD_ID, __version__, acars, capabilities, coverage, emergencies, health, notify, pipelines, schedule, toneouts, uploaders
+from . import BUILD_ID, __version__, acars, capabilities, coverage, emergencies, health, keepalive, notify, pipelines, schedule, toneouts, uploaders
 from .config import Config
 from .engine import UNPLUGGED, MeasureError, Supervisor
 from .live import LiveHub
 from .tuner_hub import TunerHub
-from .models import AcarsMessage, AuditLog, PeerLink, ToneOut, ToneTable, TrackEmergency, UploadSystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
+from .models import AcarsMessage, AuditLog, KeepAliveSchedule, PeerLink, ToneOut, ToneTable, TrackEmergency, UploadSystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
 from .sdr import enumerate_serials
 from .security import RateLimiter, SecretBox
 
@@ -149,7 +150,7 @@ def clean_benchmark(raw: dict) -> dict:
 class Context:
     def __init__(self, cfg: Config, enumerate_fn=enumerate_serials):
         self.cfg = cfg
-        for path in (cfg.data_dir, cfg.recordings_dir, cfg.log_dir):
+        for path in (cfg.data_dir, cfg.recordings_dir, cfg.log_dir, keepalive.audio_dir(cfg)):
             path.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
             cfg.data_dir.chmod(0o750)
@@ -167,6 +168,7 @@ class Context:
         self._tracks_lock = threading.Lock()  # update_tracks runs on the loop, the readers on threadpool threads
         self._data_seen: dict[tuple[str, str, int | None, str], float] = {}
         self._data_lock = threading.Lock()
+        self._keepalive_active: set[int] = set()  # schedules with a send in flight
         self._station_id: str | None = None  # cached airframes_station_id, read per message by the ingest thread
         self.live = LiveHub(cfg, self._live_demand)
         self.node_links: dict[int, object] = {}
@@ -897,8 +899,8 @@ class Context:
             tuner_out=lambda serial, kind, data: self.tuners.from_node(node_id, serial, kind, data),
             data_sink=data,
         )
-        for coroutine in (self._scheduler_loop, self._upload_loop, self._transcript_loop, self._retention_loop, self._email_loop,
-                          self.tuners.run):
+        for coroutine in (self._scheduler_loop, self._upload_loop, self._keepalive_loop, self._transcript_loop,
+                          self._retention_loop, self._email_loop, self.tuners.run):
             self.tasks.append(asyncio.create_task(coroutine(), name=coroutine.__name__))
 
     async def restart_peer_links(self) -> None:
@@ -977,6 +979,119 @@ class Context:
             if getattr(link, "is_peer", False):
                 continue  # feeds only: nothing is ever pushed at a peer
             await link.send_desired(desired.get(node_id, {}))
+
+    async def _keepalive_loop(self) -> None:
+        while True:
+            try:
+                await self.run_keepalives()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("keep-alive pass failed")
+            await asyncio.sleep(keepalive.POLL_SECONDS)
+
+    async def run_keepalives(self) -> int:
+        """Send fake Broadcastify calls for enabled schedules that have been quiet long enough."""
+        now = time.time()
+        due: list[int] = []
+        with self.db() as session:
+            for schedule in session.scalars(select(KeepAliveSchedule).where(KeepAliveSchedule.enabled.is_(True))):
+                if now >= keepalive.next_due_at(session, schedule):
+                    due.append(schedule.id)
+        for schedule_id in due:
+            await self.send_keepalive(schedule_id, "auto")
+        return len(due)
+
+    def _finish_keepalive(self, schedule_id: int, trigger: str, ok: bool, detail: str, retry: int = 0) -> None:
+        with self.db() as session:
+            schedule = session.get(KeepAliveSchedule, schedule_id)
+            if schedule is None:
+                return
+            now = time.time()
+            if ok:
+                schedule.last_sent_at = now
+                schedule.last_error = ""
+                schedule.next_attempt_at = 0.0
+            else:
+                schedule.last_error = detail[:500]
+                schedule.next_attempt_at = now + retry
+            keepalive.record_fire(session, schedule_id, trigger, "sent" if ok else "failed", detail)
+            session.commit()
+
+    async def send_keepalive(self, schedule_id: int, trigger: str = "manual", client: httpx.AsyncClient | None = None) -> tuple[bool, str]:
+        """Send one schedule's fake call to Broadcastify. Never stored as a Recording or UploadJob."""
+        if schedule_id in self._keepalive_active:
+            return False, "A keep-alive is already being sent for this schedule."
+        self._keepalive_active.add(schedule_id)
+        try:
+            failure = ""
+            target_name = ""
+            with self.db() as session:
+                schedule = session.get(KeepAliveSchedule, schedule_id)
+                if schedule is None:
+                    return False, "Keep-alive schedule not found"
+                target = session.get(Target, schedule.target_id)
+                audio = keepalive.audio_path(self.cfg, schedule.audio_rel_path)
+                if target is None:
+                    failure = "The target no longer exists"
+                else:
+                    target_name = target.name
+                    if not target.broadcastify_enabled or target.broadcastify_system_ref is None or target.broadcastify_slot is None:
+                        failure = "The target isn't set to upload to Broadcastify"
+                    elif target.kind != "audio":
+                        failure = "The target isn't an audio channel"
+                    elif audio is None or not audio.is_file():
+                        failure = "The keep-alive MP3 file is missing"
+                    else:
+                        server = self.get_setting("broadcastify_server")
+                        system, key = self._upload_system(session, target.broadcastify_system_ref)
+                        if not server or system is None or not key:
+                            failure = "The Broadcastify server or system key isn't set"
+                        else:
+                            now = time.time()
+                            fake_target = SimpleNamespace(
+                                id=target.id, name=target.name, frequency_hz=target.frequency_hz,
+                                modulation=target.modulation, broadcastify_slot=target.broadcastify_slot,
+                                broadcastify_system_ref=target.broadcastify_system_ref,
+                            )
+                            fake_recording = SimpleNamespace(
+                                id=str(uuid.uuid4()), duration=schedule.audio_duration, ended_at=now,
+                                frequency_hz=target.frequency_hz, modulation=target.modulation,
+                            )
+                            system_id = system.system_id
+            if failure:
+                self._finish_keepalive(schedule_id, trigger, False, failure, keepalive.REJECTED_RETRY_SECONDS)
+                log.warning("keep-alive %s failed: %s", target_name or schedule_id, failure)
+                return False, failure
+            try:
+                if client is None:
+                    async with httpx.AsyncClient(transport=self.http_transport, timeout=uploaders.BROADCASTIFY_TIMEOUT,
+                                                 follow_redirects=False) as own:
+                        note = await uploaders.send_broadcastify(
+                            self.cfg, own, server, system_id, key, fake_recording, fake_target, audio)
+                else:
+                    note = await uploaders.send_broadcastify(
+                        self.cfg, client, server, system_id, key, fake_recording, fake_target, audio)
+            except uploaders.UploadRejected as exc:
+                detail = str(exc) or "Broadcastify rejected the call"
+                self._finish_keepalive(schedule_id, trigger, False, detail, keepalive.REJECTED_RETRY_SECONDS)
+                log.warning("keep-alive %s rejected: %s", target_name, detail)
+                return False, detail
+            except (uploaders.UploadError, httpx.HTTPError, OSError) as exc:
+                detail = str(exc) or type(exc).__name__
+                self._finish_keepalive(schedule_id, trigger, False, detail, keepalive.TRANSIENT_RETRY_SECONDS)
+                log.warning("keep-alive %s failed: %s", target_name, detail)
+                return False, detail
+            except Exception as exc:
+                log.exception("keep-alive %s hit an unexpected error", target_name or schedule_id)
+                detail = f"Unexpected error: {type(exc).__name__}"
+                self._finish_keepalive(schedule_id, trigger, False, detail, keepalive.TRANSIENT_RETRY_SECONDS)
+                return False, detail
+            detail = note or "Sent to Broadcastify"
+            self._finish_keepalive(schedule_id, trigger, True, detail)
+            return True, detail
+        finally:
+            self._keepalive_active.discard(schedule_id)
 
     async def _upload_loop(self) -> None:
         """One lane per destination, so a slow or hung service holds up only its own uploads.
@@ -1086,6 +1201,7 @@ class Context:
             log.warning("upload %s to %s failed: %s", job.recording_id, job.destination, job.last_error)
         else:
             job.status, job.last_error = "done", note
+            job.completed_at = time.time()
 
     async def _transcript_loop(self) -> None:
         async with httpx.AsyncClient(timeout=uploaders.UPLOAD_TIMEOUT, follow_redirects=False) as client:
