@@ -1727,6 +1727,18 @@ def test_targets_take_squelch_in_db_or_off(admin, ctx):
         assert {t.squelch for t in session.scalars(select(Target))} == {0}  # nothing for the upgrade to convert
 
 
+def test_target_unit_id_toggles(admin):
+    target = make_target(admin, "Dispatch", decode_mdc=True, decode_ge_star=True, ge_star_format="E")
+    view = next(row for row in admin.get("/api/targets").json() if row["id"] == target)
+    assert (view["decode_mdc"], view["decode_ge_star"], view["ge_star_format"]) == (True, True, "E")
+    ships = make_target(admin, "Ships", hz=162_000_000, kind="ais", modulation="ais",
+                        decode_mdc=True, decode_ge_star=True, ge_star_format="C")
+    ship_view = next(row for row in admin.get("/api/targets").json() if row["id"] == ships)
+    assert (ship_view["decode_mdc"], ship_view["decode_ge_star"], ship_view["ge_star_format"]) == (False, False, "B")
+    assert admin.post("/api/targets", json={"name": "Bad", "frequency_hz": 444_000_000,
+                                            "ge_star_format": "Z"}).status_code == 422
+
+
 def test_a_database_from_before_volume_upgrades(tmp_path):
     db = tmp_path / "old.db"
     make_session_factory(db)

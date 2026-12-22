@@ -10,7 +10,7 @@ import sys
 from array import array
 from dataclasses import dataclass
 
-from . import feeds, subaudible
+from . import feeds, subaudible, unitids
 from .config import Config
 
 ANALOG = {"nfm", "fm", "am", "wfm"}  # nfm: 12.5 kHz channels; fm: 25 kHz (5 kHz deviation)
@@ -220,6 +220,13 @@ def clean_tone_squelch(value, modulation: str) -> str | None:
     return rule if modulation in TONE_FILTER_MODES else None
 
 
+def clean_ge_star_format(value) -> str:
+    try:
+        return unitids.clean_ge_star_format(value)
+    except ValueError as exc:
+        raise SpecError(str(exc)) from exc
+
+
 def _clean_channel(raw: dict) -> dict:
     channel = {
         "recorder_id": int(raw["recorder_id"]), "recorder_name": str(raw.get("recorder_name", ""))[:120],
@@ -232,6 +239,9 @@ def _clean_channel(raw: dict) -> dict:
     channel["tone_squelch"] = clean_tone_squelch(raw.get("tone_squelch"), channel["modulation"])
     channel["level_calls"] = bool(raw.get("level_calls"))
     channel["tone_outs"] = bool(raw.get("tone_outs"))
+    channel["mdc"] = bool(raw.get("mdc")) and channel["modulation"] in ("nfm", "fm")
+    channel["ge_star"] = bool(raw.get("ge_star")) and channel["modulation"] in ("nfm", "fm")
+    channel["ge_star_format"] = clean_ge_star_format(raw.get("ge_star_format"))
     if channel["modulation"] not in MULTI_MODES:
         raise SpecError("bad channel modulation")
     if channel["squelch"] is not None and not SQUELCH_DB_MIN <= channel["squelch"] <= SQUELCH_DB_MAX:
@@ -276,6 +286,9 @@ def sanitize_spec(spec: dict) -> dict:
     clean["tone_squelch"] = clean_tone_squelch(spec.get("tone_squelch"), clean["modulation"])
     clean["level_calls"] = bool(spec.get("level_calls"))
     clean["tone_outs"] = bool(spec.get("tone_outs")) and clean["modulation"] in ANALOG
+    clean["mdc"] = bool(spec.get("mdc")) and clean["modulation"] in ("nfm", "fm")
+    clean["ge_star"] = bool(spec.get("ge_star")) and clean["modulation"] in ("nfm", "fm")
+    clean["ge_star_format"] = clean_ge_star_format(spec.get("ge_star_format"))
     if clean["kind"] not in ("audio", "adsb", "ais", "acars", "rtltcp", "tuner", "multi"):
         raise SpecError("bad kind")
     if clean["kind"] == "multi":

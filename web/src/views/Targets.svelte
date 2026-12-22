@@ -7,7 +7,7 @@
   import { clearAfter } from '../notice.svelte.js';
 
   const blank = () => ({
-    id: null, name: '', description: '', kind: 'audio', mhz: '', modulation: 'nfm', squelch: -40, volume_db: 0, tone_filter: 'medium', toneMode: 'off', toneCode: '', level_calls: true, decode_tone_outs: false, tone_table_id: '',
+    id: null, name: '', description: '', kind: 'audio', mhz: '', modulation: 'nfm', squelch: -40, volume_db: 0, tone_filter: 'medium', toneMode: 'off', toneCode: '', level_calls: true, decode_tone_outs: false, decode_mdc: false, decode_ge_star: false, ge_star_format: 'B', tone_table_id: '',
     clearcut_enabled: false, clearcut_system_ref: '', clearcut_id: '', rdio_enabled: false, rdio_system_ref: '', rdio_talkgroup: '',
     broadcastify_enabled: false, broadcastify_system_ref: '', broadcastify_slot: '',
     channels: [], newChannel: '', airframes_enabled: false, feeds: blankFeeds(),
@@ -43,6 +43,7 @@
     eu: ['Europe', [131.525, 131.725, 131.825]],
   };
   const MAX_SPAN_MHZ = 2;
+  const GE_STAR_FORMATS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'];
   const MODE_NAMES = { nfm: 'NFM (12.5 kHz)', fm: 'FM (25 kHz)', adsb: 'ADS-B', uat: 'UAT (978)', ais: 'AIS', acars: 'ACARS', rtltcp: 'rtl_tcp', tuner: 'Tuner' };
   // These frequencies are the standard ones each decoder listens on. ADS-B picks its own band.
   const ADSB_BANDS = { adsb: 1090, uat: 978 };
@@ -135,6 +136,9 @@
       acars_channels: channelsHz, airframes_enabled: form.kind === 'acars' && form.airframes_enabled,
       feeds: feedsBody(form.kind, form.feeds),
       squelch: optionalNumber(form.squelch), volume_db: Number(form.volume_db || 0), tone_filter: form.tone_filter || 'off', tone_squelch: toneRule(form), level_calls: form.kind === 'audio' && Boolean(form.level_calls), decode_tone_outs: form.kind === 'audio' && Boolean(form.decode_tone_outs),
+      decode_mdc: audio && ['nfm', 'fm'].includes(form.modulation) && Boolean(form.decode_mdc),
+      decode_ge_star: audio && ['nfm', 'fm'].includes(form.modulation) && Boolean(form.decode_ge_star),
+      ge_star_format: form.ge_star_format || 'B',
       clearcut_enabled: audio && Boolean(form.clearcut_enabled), clearcut_system_ref: optionalInt(form.clearcut_system_ref), clearcut_id: optionalInt(form.clearcut_id),
       ...(audio && form.decode_tone_outs ? { tone_table_id: form.tone_table_id === '' ? null : Number(form.tone_table_id) } : {}),
       rdio_enabled: audio && Boolean(form.rdio_enabled), rdio_system_ref: optionalInt(form.rdio_system_ref), rdio_talkgroup: optionalInt(form.rdio_talkgroup),
@@ -156,7 +160,7 @@
     form = {
       ...blank(), ...target, mhz: target.frequency_hz / 1e6,
       clearcut_enabled: Boolean(target.clearcut_enabled), clearcut_system_ref: target.clearcut_system_ref ?? '', clearcut_id: target.clearcut_id ?? '',
-      rdio_enabled: Boolean(target.rdio_enabled), rdio_system_ref: target.rdio_system_ref ?? '', rdio_talkgroup: target.rdio_talkgroup ?? '', volume_db: target.volume_db ?? 0, tone_filter: target.tone_filter ?? 'off', ...toneForm(target.tone_squelch), level_calls: Boolean(target.level_calls), decode_tone_outs: Boolean(target.decode_tone_outs), tone_table_id: target.tone_table_id ?? '',
+      rdio_enabled: Boolean(target.rdio_enabled), rdio_system_ref: target.rdio_system_ref ?? '', rdio_talkgroup: target.rdio_talkgroup ?? '', volume_db: target.volume_db ?? 0, tone_filter: target.tone_filter ?? 'off', ...toneForm(target.tone_squelch), level_calls: Boolean(target.level_calls), decode_tone_outs: Boolean(target.decode_tone_outs), decode_mdc: Boolean(target.decode_mdc), decode_ge_star: Boolean(target.decode_ge_star), ge_star_format: target.ge_star_format || 'B', tone_table_id: target.tone_table_id ?? '',
       broadcastify_enabled: Boolean(target.broadcastify_enabled), broadcastify_system_ref: target.broadcastify_system_ref ?? '', broadcastify_slot: target.broadcastify_slot ?? '',
       channels: (target.acars_channels ?? []).map((hz) => +(hz / 1e6).toFixed(4)), newChannel: '', airframes_enabled: Boolean(target.airframes_enabled),
       feeds: blankFeeds(target.feeds ?? {}),
@@ -354,6 +358,23 @@
               {#each toneTables.filter((table) => !table.is_default) as table (table.id)}<option value={table.id}>{table.name}</option>{/each}
             </select>
             {#if !toneTables.length}<span class="hint">Named from Admin &gt; Tone-outs.</span>{/if}
+          </label>
+        {/if}
+      {/if}
+      {#if ['nfm', 'fm'].includes(form.modulation)}
+        <div class="field"><span>Unit IDs</span>
+          <div class="flags">
+            <label class="tick"><input type="checkbox" bind:checked={form.decode_mdc} /> MDC1200</label>
+            <label class="tick"><input type="checkbox" bind:checked={form.decode_ge_star} /> GE-Star</label>
+          </div>
+          <span class="hint">Decode analog ANI/unit ID bursts at the start and end of calls. Enable only the formats this channel uses.</span>
+        </div>
+        {#if form.decode_ge_star}
+          <label class="field"><span>GE-Star format</span>
+            <select bind:value={form.ge_star_format}>
+              {#each GE_STAR_FORMATS as letter (letter)}<option value={letter}>{letter}</option>{/each}
+            </select>
+            <span class="hint">Format B is the industry standard. Choose the system's format if it uses another.</span>
           </label>
         {/if}
       {/if}

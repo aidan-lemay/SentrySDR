@@ -557,6 +557,8 @@ class Context:
             "ppm": source.ppm, "volume_db": target.volume_db or 0, "tone_filter": target.tone_filter,
             "tone_squelch": target.tone_squelch, "level_calls": bool(target.level_calls),
             "tone_outs": bool(target.decode_tone_outs),
+            "mdc": bool(target.decode_mdc), "ge_star": bool(target.decode_ge_star),
+            "ge_star_format": target.ge_star_format or "B",
             "channels": target.acars_channels or [] if target.kind == "acars" else [],
             "feeds": target.feeds or {} if target.kind in ("adsb", "ais") else {},
             "feeder_uuid": source.feeder_uuid,
@@ -585,6 +587,8 @@ class Context:
                 "volume_db": target.volume_db or 0, "tone_filter": target.tone_filter,
                 "tone_squelch": target.tone_squelch, "level_calls": bool(target.level_calls),
                 "tone_outs": bool(target.decode_tone_outs),
+                "mdc": bool(target.decode_mdc), "ge_star": bool(target.decode_ge_star),
+                "ge_star_format": target.ge_star_format or "B",
             }
             if pipelines.multi_plan([(c["frequency_hz"], c["modulation"]) for c in channels + [channel]]) is None:
                 left_out.append(recorder)  # it was edited since, and no longer fits

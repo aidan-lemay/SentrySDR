@@ -433,6 +433,9 @@ class TargetBody(BaseModel):
     tone_squelch: str = Field(default="off", max_length=12)
     level_calls: bool = False  # one gain per recorded call, to a common level
     decode_tone_outs: bool = False  # find QC2 and long-tone pages, named from a Tone table
+    decode_mdc: bool = False  # find MDC1200 unit ID bursts
+    decode_ge_star: bool = False  # find GE-Star unit ID bursts
+    ge_star_format: str = Field(default="B", pattern=r"^[A-P]$")
     tone_table_id: int | None = None  # which tone table names this target's pages; None is the default table
     clearcut_enabled: bool = False
     clearcut_system_ref: int | None = None  # an UploadSystem, as for Broadcastify
@@ -524,6 +527,9 @@ def _target_view(target: Target) -> dict:
     view["tone_squelch"] = target.tone_squelch or "off"
     view["level_calls"] = bool(target.level_calls)
     view["decode_tone_outs"] = bool(target.decode_tone_outs)
+    view["decode_mdc"] = bool(target.decode_mdc)
+    view["decode_ge_star"] = bool(target.decode_ge_star)
+    view["ge_star_format"] = target.ge_star_format or "B"
     view["tone_table_id"] = target.tone_table_id
     view["tone_table_name"] = target.tone_table.name if target.tone_table_id else None
     return view
@@ -536,6 +542,9 @@ def _target_values(body: TargetBody) -> dict:
     values["tone_squelch"] = pipelines.clean_tone_squelch(values["tone_squelch"], body.modulation) if body.kind == "audio" else None
     values["level_calls"] = body.level_calls and body.kind == "audio"
     values["decode_tone_outs"] = body.decode_tone_outs and body.kind == "audio" and body.modulation in pipelines.ANALOG
+    values["decode_mdc"] = body.decode_mdc and body.kind == "audio" and body.modulation in ("nfm", "fm")
+    values["decode_ge_star"] = body.decode_ge_star and body.kind == "audio" and body.modulation in ("nfm", "fm")
+    values["ge_star_format"] = body.ge_star_format if body.kind == "audio" and body.modulation in ("nfm", "fm") else "B"
     # A target that no longer decodes tone-outs goes back to the default table.
     values["tone_table_id"] = body.tone_table_id if values["decode_tone_outs"] else None
     return values

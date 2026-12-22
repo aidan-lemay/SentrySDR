@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from . import aio
-from . import acars, capabilities, feeds, pipelines, sdr, subaudible, toneouts
+from . import acars, capabilities, feeds, pipelines, sdr, subaudible, toneouts, unitids
 from .config import Config
 
 log = logging.getLogger("sentrysdr.engine")
@@ -499,9 +499,12 @@ class CallWriter:
         self.subaudio = subaudible.Collector(subaudio_rate, seconds) if rule else None
         # Pages in the call, only when its target decodes tone-outs.
         self.toneouts = toneouts.Detector(rate) if spec.get("tone_outs") else None
+        # MDC1200 and GE-Star bursts at the start or end of analog FM calls.
+        self.unitids = (unitids.Detector(spec.get("mdc"), spec.get("ge_star"), spec.get("ge_star_format") or "B")
+                        if spec.get("mdc") or spec.get("ge_star") else None)
         self.id = str(uuid.uuid4())
         self.started_at = time.time()
-        self.unit_id: str | None = None  # P25 source/unit ID, when the decoder reports one
+        self.unit_id: str | None = None  # P25 or analog source/unit ID, when one is reported
         self.raw_path = tmp_dir / f"{self.id}.raw"
         self.handle = open(self.raw_path, "wb")
         self.bytes = 0
@@ -530,6 +533,11 @@ class CallWriter:
             self.toneouts.feed(chunk)
         self.handle.write(chunk)
         self.bytes += len(chunk)
+
+    def feed_signaling(self, chunk: bytes) -> None:
+        """Give the in-band unit ID detector the audio before tone filtering or volume."""
+        if self.unitids is not None:
+            self.unitids.feed(chunk)
 
     async def finish(self) -> bool:
         self.handle.close()
@@ -574,6 +582,8 @@ class CallWriter:
                 log.error("[%s] encoding failed: %s", self.serial, err.decode(errors="replace")[:300])
                 mp3.unlink(missing_ok=True)
                 return False
+            if self.unit_id is None and self.unitids is not None:
+                self.unit_id = self.unitids.finish()
             spec = self.spec
             meta = {
                 "id": self.id,
@@ -1031,6 +1041,8 @@ class Worker:
                         writer.unit_id = heard.unit_id
                     self._decoder_writer = writer
                     shown = False
+                if not digital:
+                    writer.feed_signaling(chunk)  # before the tone filter and volume
                 if writer.subaudio is not None and not digital:
                     writer.subaudio.feed(chunk)  # before the tone filter takes the tone out
                 if not digital:
@@ -1202,14 +1214,17 @@ class Worker:
     def _channel_audio(self, spec: dict, channel: dict, target_id: int, state: dict, pcm: bytes, now_: float,
                        sub_rate: float = subaudible.RATE) -> None:
         cfg = self.cfg
-        pcm = state["volume"](pcm, channel.get("volume_db", 0))
+        raw_pcm = pcm
         if state["writer"] is None:
             call_spec = {**spec, **{k: channel[k] for k in ("recorder_id", "recorder_name", "target_id", "target_name",
                                                            "frequency_hz", "modulation", "tone_squelch",
-                                                           "level_calls", "volume_db", "tone_outs") if k in channel}}
+                                                           "level_calls", "volume_db", "tone_outs",
+                                                           "mdc", "ge_star", "ge_star_format") if k in channel}}
             state["writer"] = CallWriter(cfg, call_spec, self.serial, pipelines.PCM_RATE, self.sup.tmp_dir, self.sup.call_sink,
                                          subaudio_rate=sub_rate)
             state["shown"] = False
+        state["writer"].feed_signaling(raw_pcm)
+        pcm = state["volume"](raw_pcm, channel.get("volume_db", 0))
         state["writer"].write(pcm)
         if not state["shown"] and state["writer"].duration >= cfg.min_call_seconds:
             # On air once it's long enough to keep: a blip shorter than that isn't saved, so it isn't shown.
