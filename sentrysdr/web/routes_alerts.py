@@ -95,7 +95,7 @@ def _since(user: User) -> float:
 
 
 @router.get("/alerts")
-def alerts(user: User = Depends(current_user), db=Depends(get_db)):
+def alerts(request: Request, user: User = Depends(current_user), db=Depends(get_db)):
     """What matched this user's words, or was marked important, since they last looked."""
     since, perms, items, count = _since(user), effective_permissions(user), [], 0
     if "listen_recordings" in perms:
@@ -130,6 +130,8 @@ def alerts(user: User = Depends(current_user), db=Depends(get_db)):
             })
         codes, max_km = emergencies.wanted(user.emergency_codes), user.emergency_km
         if codes:
+            ctx = ctx_of(request)
+            tracked = {group: emergencies.located_idents(group, ctx.current_tracks(group)) for group in ("adsb", "ais")}
             for e in db.scalars(select(TrackEmergency).where(TrackEmergency.first_seen > since).order_by(TrackEmergency.first_seen.desc())):
                 if not emergencies.matches_user(e, codes, max_km):
                     continue
@@ -138,6 +140,7 @@ def alerts(user: User = Depends(current_user), db=Depends(get_db)):
                     items.append({
                         "kind": "emergency", "id": e.id, "at": e.first_seen, "title": " ".join(filter(None, (e.name, e.callsign))) or e.ident.upper(),
                         "text": emergencies.describe(e.codes or []), "what": e.kind, "ended_at": e.ended_at,
+                        "ident": e.ident, "codes": list(e.codes or []), "tracked": e.ident in tracked.get(e.kind, set()),
                         "distance_km": e.distance_km, "source_name": e.source_name, "altitude": e.altitude,
                         "matches": [], "important": False, "important_by": None,
                     })

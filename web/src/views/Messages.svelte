@@ -24,6 +24,7 @@
 
   const tailFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('tail'));
   const idFilter = $derived(new URLSearchParams(route.split('?')[1] ?? '').get('id'));  // from an alert email
+  const mapHref = (message) => message.tracked ? `#/maps?kind=${message.tracked.kind}&select=${encodeURIComponent(message.tracked.ident)}` : '';
 
   // The filters last searched with. Polling uses these, not what's half typed.
   const DEFAULTS = { search: '', showEmpty: false, importantOnly: false, start: '', end: '', order: 'desc', from: '' };
@@ -191,7 +192,11 @@
   {#each items as message (message.id)}
     <div class="call" class:important={message.important || message.matches.length}>
       <div>
-        <strong class="mono">{message.flight || 'No flight'}</strong>
+        {#if message.tracked}
+          <a href={mapHref(message)} title="Show on map"><strong class="mono">{message.flight || message.tail || 'Tracked aircraft'}</strong></a>
+        {:else}
+          <strong class="mono">{message.flight || 'No flight'}</strong>
+        {/if}
         {#if message.tail}<a class="mono small" href={`#/messages?tail=${encodeURIComponent(message.tail)}`}>{message.tail}</a>{/if}
         {#if message.label}<span class="small dim">label {message.label}</span>{/if}
         <button class="link-button small source-tag" title="Show only messages from here" onclick={(event) => showOnly(message, event)}>{sourceLabel(message)}</button>

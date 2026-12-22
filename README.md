@@ -334,6 +334,7 @@ The Maps page merges aircraft from every ADS-B receiver and ships from every AIS
 - **Trails:** A line behind each aircraft shows its last 10 minutes.
 - **Receivers:** Give an SDR a location under **Admin > SDR sources**. Set latitude, longitude, and optionally antenna height. The SDR shows as a square. Anyone who can see maps sees where it is.
 - **Coverage:** For each located ADS-B receiver, an outline follows the farthest aircraft heard in each 10° direction. SentrySDR ignores positions over 450 km away as bad decodes. Coverage is saved across restarts and starts again if the receiver moves.
+- **Links:** An aircraft's info box links to its ACARS messages. Alerts and ACARS messages link back to the map with a tracked aircraft or ship selected.
 
 You can turn trails and coverage off above the map.
 
@@ -351,6 +352,7 @@ SentrySDR draws an aircraft or ship in an emergency larger and in red on the map
 - **No false alarms from one bad decode:** An aircraft MUST show a squawk or status for 10 seconds. It MUST appear in at least 3 updates before it counts. AIS messages carry a checksum, and these values are set on purpose, so AIS values count at once.
 - **One event per emergency:** SentrySDR keeps one event however many receivers hear it, until it has not been seen for 5 minutes. If it starts again after that, it becomes a new event. A restart carries on the same event instead of alerting again.
 - **The record:** **Alerts > Emergencies** lists every recorded event. It shows the flight or ship name, registration or callsign, and ICAO address or MMSI. It also shows start and end times, last position and altitude, and distance from the SDR that heard it first. Events are kept as long as ACARS messages. Anyone with the Maps permission can see them.
+- **Trigger codes and map links:** Alert cards show the raw trigger code, such as `adsb_downed` or `squawk_7700`. A name or ICAO/MMSI links to the map only while that target is still tracked with a position.
 - **Your alerts:** Under **Alerts > Keywords and email**, choose which kinds appear under **New alerts**. Choose a distance of 25, 50, 100, or 200 km from the SDR that heard it, or anywhere. Distance needs that SDR's location. An SDR without a location always counts. By default, everything is chosen except aground and not under command, which ships often leave set by mistake.
 - **Email:** Tick **Email me about these straight away** with email alerts turned on. See [Email alerts](#email-alerts). SentrySDR emails an emergency at once, even inside your gap between emails, with anything else waiting. The subject starts with EMERGENCY. It still counts toward the daily limit.
 
@@ -456,7 +458,7 @@ ACARS is the short text messages aircraft send on VHF. An ACARS target lists the
 
 Messages appear on the **Messages** page, newest first, and update by themselves. Search by flight, registration, label, or text. Choose **Oldest first**, or narrow the list to a date range. **Clear** returns to the full list, newest first, including from a link to one aircraft's messages. Recordings has the same order and Clear behavior. Both pages, like Emergencies, have Newer and Older above the list and below it. New messages and calls appear by themselves only on the first page, newest first.
 
-Messages with no text, mostly link checks, are hidden unless you tick **Show messages with no text**. On the ADS-B map, an aircraft that sent messages in the last hour links to them. SentrySDR matches them by registration through `tar1090`'s aircraft database. It does not match flight numbers because ACARS and ADS-B use different airline codes.
+Messages with no text, mostly link checks, are hidden unless you tick **Show messages with no text**. On the ADS-B map, an aircraft links to its ACARS messages by registration. The link shows a count for messages in the last hour. Messages from an actively tracked aircraft link back to the map with that aircraft selected. SentrySDR matches them by registration or flight number.
 
 An aircraft registration opens the aircraft's record in a new tab. For a US N-number, the page links to the FAA registry with FlightAware beside it. For other countries, it links to FlightAware. Registrations come from `tar1090`'s aircraft database, so they show only when `tar1090` is installed. If two sticks hear the same message, SentrySDR keeps it once.
 

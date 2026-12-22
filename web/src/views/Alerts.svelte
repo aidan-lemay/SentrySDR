@@ -11,6 +11,7 @@
   const canMaps = $derived(user?.permissions.includes('maps'));
   let data = $state(null);
   let error = $state('');
+  const mapHref = (item) => `#/maps?kind=${item.what}&select=${encodeURIComponent(item.ident)}`;
 
   async function load() {
     try {
@@ -59,7 +60,17 @@
     {#each data.items as item (`${item.kind}-${item.id}`)}
       <div class="call important">
         <div>
-          <strong>{item.title}</strong>
+          {#if item.kind === 'emergency' && item.tracked}
+            <a href={mapHref(item)}><strong>{item.title}</strong></a>
+          {:else}
+            <strong>{item.title}</strong>
+          {/if}
+          {#if item.kind === 'emergency' && item.ident}
+            <span class="small mono dim">
+              {item.what === 'adsb' ? 'ICAO' : 'MMSI'}
+              {#if item.tracked}<a href={mapHref(item)}>{item.ident.toUpperCase()}</a>{:else}{item.ident.toUpperCase()}{/if}
+            </span>
+          {/if}
           <span class="small">{item.kind === 'call' ? `${formatTime(item.started_at)}, ${formatDuration(item.duration)}` : formatTime(item.at)}</span>
         </div>
         <div class="small">
@@ -68,8 +79,12 @@
         </div>
         {#if item.kind === 'emergency'}
           <div class="st-bad">{item.what === 'adsb' ? 'Aircraft' : 'Ship'} emergency: {item.text}</div>
+          {#if item.codes?.length}<div class="small dim">Triggered by: <span class="mono">{item.codes.join(', ')}</span></div>{/if}
           <div class="small dim">{item.distance_km != null ? `${Math.round(item.distance_km)} km from ${item.source_name}` : `Heard by ${item.source_name}`}{item.altitude != null ? `, ${Math.round(item.altitude)} ft` : ''}{item.ended_at ? `, ended ${formatTime(item.ended_at)}` : ', still showing'}</div>
-          <div class="small"><a href={item.ended_at ? '#/alerts?tab=emergencies' : '#/maps'}>{item.ended_at ? 'All emergencies' : 'See it on the map'}</a></div>
+          <div class="small">
+            {#if item.tracked}<a href={mapHref(item)}>See it on the map</a>{:else if !item.ended_at}<span class="dim">Not currently tracked</span>{/if}
+            {#if item.ended_at}{item.tracked ? ' · ' : ''}<a href="#/alerts?tab=emergencies">All emergencies</a>{/if}
+          </div>
         {:else if item.kind === 'call'}
           <!-- svelte-ignore a11y_media_has_caption -->
           <audio src={`api/recordings/${item.id}/audio`} controls preload="none"></audio>

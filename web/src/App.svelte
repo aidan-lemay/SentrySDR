@@ -128,7 +128,7 @@
     {:else if view === 'targets'}
       <Targets {user} />
     {:else if view === 'maps'}
-      <Maps {user} />
+      <Maps {user} {route} />
     {:else if view === 'alerts'}
       <Alerts {route} {user} onSeen={refreshAlerts} />
     {:else if view === 'scanner'}
