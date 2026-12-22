@@ -1,15 +1,21 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import L from 'leaflet';
   import { api } from '../lib.js';
 
-  let { user } = $props();
+  let { user, route = '' } = $props();
+  const routeParams = (text) => new URLSearchParams(text.split('?')[1] ?? '');
+  const routeKind = $derived(['adsb', 'ais'].includes(routeParams(route).get('kind')) ? routeParams(route).get('kind') : '');
+  const routeSelect = $derived(routeParams(route).get('select') ?? '');
   let kind = $state('adsb');
   let items = $state([]);
   let receivers = $state([]);
   let showTrails = $state(true);
   let showCoverage = $state(true);
   let error = $state('');
+  let loaded = $state(false);
+  let pendingSelect = $state('');
+  let selectNotice = $state('');
   let host;
   let map;
   let receiverLayer;
@@ -82,11 +88,17 @@
       }
       node.append(row);
     }
-    if (kind === 'adsb' && item.acars_count) {
-      const link = document.createElement('a');
-      link.href = `#/messages?tail=${encodeURIComponent(item.acars_tail)}`;
-      link.textContent = `${item.acars_count} ACARS message${item.acars_count === 1 ? '' : 's'} in the last hour`;
-      node.append(link);
+    if (kind === 'adsb') {
+      const tail = item.acars_tail || item.registration || '';
+      const flight = String(item.flight || '').trim();
+      if (tail || flight) {
+        const link = document.createElement('a');
+        link.href = tail ? `#/messages?tail=${encodeURIComponent(tail)}` : `#/messages?search=${encodeURIComponent(flight)}`;
+        link.textContent = item.acars_count
+          ? `${item.acars_count} ACARS message${item.acars_count === 1 ? '' : 's'} in the last hour`
+          : 'Show ACARS messages';
+        node.append(link);
+      }
     }
     return node;
   }
@@ -149,6 +161,21 @@
     if (item.emergency) marker.bringToFront();
   }
 
+  function applySelection() {
+    if (!pendingSelect || !map) return;
+    const item = located.find((entry) => keyOf(entry) === pendingSelect);
+    if (!item) {
+      if (loaded) selectNotice = kind === 'adsb' ? 'That aircraft is no longer being tracked.' : 'That ship is no longer being tracked.';
+      return;
+    }
+    const marker = markers.get(pendingSelect);
+    if (!marker) return;
+    pendingSelect = '';
+    selectNotice = '';
+    map.setView([item.lat, item.lon], Math.max(map.getZoom(), 9));
+    marker.openPopup();
+  }
+
   function draw() {
     if (!markerLayer) return;
     const style = getComputedStyle(document.documentElement);
@@ -176,6 +203,7 @@
       map.fitBounds(L.latLngBounds(located.map((i) => [i.lat, i.lon])), { maxZoom: 10, padding: [30, 30] });
       fitted = true;
     }
+    applySelection();
   }
 
   let generation = 0;
@@ -187,6 +215,7 @@
       items = reply.items;
       receivers = reply.receivers ?? [];
       error = '';
+      loaded = true;
       draw();
     } catch (failure) {
       error = failure.message;
@@ -197,13 +226,33 @@
     kind = next;
     fitted = false;
     items = [];
+    loaded = false;
+    pendingSelect = '';
+    selectNotice = '';
+    if (!markerLayer) return;
     markerLayer.clearLayers();
     markers.clear();
     draw();
     refresh();
   }
 
+  let routeKey = '';
+  $effect(() => {
+    const key = `${routeKind}|${routeSelect}`;
+    if (key === routeKey) return;
+    routeKey = key;
+    untrack(() => {
+      if (routeKind && routeKind !== kind) choose(routeKind);
+      pendingSelect = routeSelect;
+      selectNotice = '';
+      if (markerLayer) draw();
+    });
+  });
+
   onMount(() => {
+    const initial = routeParams(route);
+    kind = initial.get('kind') === 'ais' ? 'ais' : 'adsb';
+    pendingSelect = initial.get('select') ?? '';
     map = L.map(host, { worldCopyJump: true }).setView([39.5, -98.35], 4);
     L.tileLayer(user.map_tile_url, {
       maxZoom: 18,
@@ -229,8 +278,9 @@
   });
 </script>
 
-<h1>Maps</h1>
-{#if error}<div class="err" role="alert">{error}</div>{/if}
+ <h1>Maps</h1>
+ {#if error}<div class="err" role="alert">{error}</div>{/if}
+ {#if selectNotice}<div class="err" role="status">{selectNotice}</div>{/if}
 {#if inEmergency.length}
   <div class="err" role="status">
     {#each inEmergency as item (kind === 'adsb' ? item.hex : item.mmsi)}

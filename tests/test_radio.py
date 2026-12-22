@@ -2302,8 +2302,34 @@ def test_map_aircraft_link_to_their_messages(ctx, app, admin, tmp_path):
     ctx.update_tracks("adsb", ctx.local_node_id, "SER1", {"aircraft": [{"hex": "a00001"}, {"hex": "a12345"}, {"hex": "bbbbbb"}]})
     items = {a["hex"]: a for a in admin.get("/api/maps/adsb").json()["items"]}
     assert items["a00001"]["registration"] == "N1" and items["a00001"]["acars_count"] == 1 and items["a00001"]["acars_tail"] == "N1"
-    assert items["a12345"]["registration"] == "N9" and "acars_count" not in items["a12345"]
+    assert items["a12345"]["registration"] == "N9" and items["a12345"]["acars_tail"] == "N9" and "acars_count" not in items["a12345"]
     assert "registration" not in items["bbbbbb"]
+
+
+def test_messages_link_to_currently_tracked_aircraft(ctx, app, admin, tmp_path):
+    import gzip
+    db2 = tmp_path / "tar1090" / "db2"
+    db2.mkdir(parents=True)
+    (db2 / "A.js").write_bytes(gzip.compress(json.dumps({"children": ["A0"], "12345": ["N9"]}).encode()))
+    (db2 / "A0.js").write_bytes(gzip.compress(json.dumps({"children": [], "0001": ["N1", "C172"]}).encode()))
+    app.state.tar1090_dir = tmp_path / "tar1090"
+    ctx.update_tracks("adsb", ctx.local_node_id, "SER1", {"aircraft": [
+        {"hex": "a00001", "flight": "UAL123", "lat": 43.0, "lon": -77.0},
+        {"hex": "a00002", "r": "N2", "flight": "DL22", "lat": 44.0, "lon": -78.0},
+        {"hex": "a00003", "flight": "NOPOS"},
+    ]})
+    add_message(ctx, tail="N1", flight="UAL123", text="BY TAIL")
+    add_message(ctx, tail="N9", flight="UAL123", text="BY FLIGHT")
+    add_message(ctx, tail="N1", flight="OTHER", text="BY TAIL ONLY")
+    add_message(ctx, tail="N2", flight="DL22", text="BY RAW TAIL")
+    add_message(ctx, tail="N3", flight="NOPOS", text="NO POSITION")
+    add_message(ctx, tail="N4", flight="UNKNOWN", text="UNTRACKED")
+    items = {m["text"]: m for m in admin.get("/api/messages").json()["items"]}
+    assert items["BY TAIL"]["tracked"] == {"kind": "adsb", "ident": "a00001"}
+    assert items["BY FLIGHT"]["tracked"] == {"kind": "adsb", "ident": "a00001"}
+    assert items["BY TAIL ONLY"]["tracked"] == {"kind": "adsb", "ident": "a00001"}
+    assert items["BY RAW TAIL"]["tracked"] == {"kind": "adsb", "ident": "a00002"}
+    assert "tracked" not in items["NO POSITION"] and "tracked" not in items["UNTRACKED"]
 
 
 def test_retired_uses_dropped(tmp_path, admin):

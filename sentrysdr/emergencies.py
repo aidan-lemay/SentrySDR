@@ -94,6 +94,16 @@ def describe(codes) -> str:
     return ", ".join(one(c) for c in shown)
 
 
+def located_idents(kind: str, items: list[dict]) -> set[str]:
+    """Identifiers in these tracks that have a position the map can select."""
+    found = set()
+    for item in items:
+        ident = ident_for(kind, item)
+        if ident and _number(item.get("lat")) is not None and _number(item.get("lon")) is not None:
+            found.add(ident)
+    return found
+
+
 def distance_km(a: tuple[float, float], b: tuple[float, float]) -> float:
     lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
     h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
