@@ -200,6 +200,19 @@ async def test_digital_pipeline_pipes_tuner_into_decoder(tmp_path):
     assert calls[0][0]["modulation"] == "p25p1"
 
 
+def test_decoder_heard_reads_p25_unit_ids():
+    heard = engine.DecoderHeard()
+    assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; LDU1  Group Voice Channel User - Group 123 Source 456 LSD: 00 00")
+    assert heard.unit_id == "456" and heard.unit_at
+    assert heard.feed("15:49:57 Sync: +P25p1 NAC/CC: 415; LDU1  Unit to Unit Voice Channel User - Target 789 Source 321")
+    assert heard.unit_id == "321"
+    assert heard.feed("15:49:58 Sync: +P25p1 NAC/CC: 415; LDU1  Unit to Unit Voice Channel User - ExtendedTGT: 789; SRC: 654;")
+    assert heard.unit_id == "654"
+    assert heard.feed("15:49:59 Sync: +P25p1 NAC/CC: 415; LDU1  Group Voice Channel User - Group 123 Source 0")
+    assert heard.unit_id == "654"
+    assert engine.clean_unit_id("0") is None and engine.clean_unit_id("16777216") is None
+
+
 def test_decoder_heard_reports_complete_data_messages():
     heard = engine.DecoderHeard()
     assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
@@ -272,6 +285,28 @@ time.sleep(60)
         await sup.apply({"SER1": spec(modulation="p25p1")})
         assert await wait_for(lambda: any(e.get("kind") == "Network Status Broadcast" for e in events))
         assert any("WACN [BB800] SYSID [280]" in e["text"] for e in events)
+    finally:
+        await sup.shutdown()
+
+
+async def test_p25_voice_call_keeps_unit_id(tmp_path):
+    bins = tmp_path / "bin"
+    install_tool(bins, "rtl_fm", "#!/usr/bin/env python3\nimport sys,time\nsys.stdout.buffer.write(b'\\x10\\x00'*3200);sys.stdout.buffer.flush();time.sleep(60)\n")
+    install_tool(bins, "dsd-fme", """#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; LDU1  Group Voice Channel User - Group 123 Source 456 LSD: 00 00\\n")
+sys.stderr.flush()
+data = sys.stdin.buffer.read(6400)
+sys.stdout.buffer.write(data)
+sys.stdout.buffer.flush()
+time.sleep(60)
+""")
+    calls = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), calls)
+    try:
+        await sup.apply({"SER1": spec(modulation="p25p1")})
+        assert await wait_for(lambda: len(calls) == 1)
+        assert calls[0][0]["unit_id"] == "456"
     finally:
         await sup.shutdown()
 
@@ -716,6 +751,16 @@ def test_call_upload_target_must_belong_to_that_source(ctx, app):
         session.add(Recorder(name="Field", source_id=source_id, target_id=target_id))
         session.commit()
     assert upload(client, key, call_meta(target_id=target_id, source_id=source_id)).status_code == 200
+
+
+def test_call_upload_keeps_valid_p25_unit_id(ctx, app):
+    key = fake_node(ctx)
+    client = client_for(app)
+    assert upload(client, key, call_meta(unit_id="456")).status_code == 200
+    assert upload(client, key, call_meta(unit_id="not-an-id")).status_code == 200
+    with ctx.db() as session:
+        units = sorted(row.unit_id or "" for row in session.query(Recording).all())
+    assert units == ["", "456"]
 
 
 def test_call_upload_is_idempotent(ctx, app):

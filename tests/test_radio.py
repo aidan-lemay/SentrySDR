@@ -401,7 +401,7 @@ def test_invalid_schedule_refused(admin):
 
 
 # --- recordings ------------------------------------------------------------
-def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target_name="K1ABC"):
+def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target_name="K1ABC", unit_id=None):
     started = started or time.time()
     audio = tmp_path / f"{uuid.uuid4()}.mp3"
     audio.write_bytes(b"ID3fake-mp3-data")
@@ -409,9 +409,17 @@ def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target
         "id": str(uuid.uuid4()), "serial": "SER1", "source_id": source_id, "source_name": "Source 1",
         "target_id": target_id, "target_name": target_name, "recorder_name": "r", "frequency_hz": 444_444_000,
         "modulation": "nfm", "started_at": started, "ended_at": started + 3, "duration": 3.0,
+        **({"unit_id": unit_id} if unit_id is not None else {}),
     }
     assert ctx.store_call(meta, audio, "node")
     return meta["id"]
+
+
+def test_recordings_show_and_search_p25_unit_id(ctx, tmp_path, admin):
+    call = store(ctx, tmp_path, unit_id="456")
+    found = admin.get("/api/recordings", params={"search": "456"}).json()["items"]
+    assert [item["id"] for item in found] == [call]
+    assert found[0]["unit_id"] == "456"
 
 
 def test_recordings_survive_deleting_their_setup(ctx, tmp_path, admin):
@@ -532,6 +540,19 @@ def test_clearcut_form_matches_trunk_recorder_plugin():
     assert set(form) == {"freq", "error_count", "spike_count", "start_time", "stop_time", "call_length",
                          "talkgroup_num", "emergency", "api_key", "source_list"}
     assert form["talkgroup_num"] == "77" and form["start_time"] == "1000" and form["source_list"] == "[]"
+
+
+def test_uploads_carry_p25_unit_id():
+    recording = SimpleNamespace(frequency_hz=444_444_000, started_at=1000.4, ended_at=1003.4, duration=3.0,
+                                modulation="p25p1", unit_id="456")
+    target = SimpleNamespace(broadcastify_slot=3, rdio_talkgroup=54241, clearcut_id=77,
+                             broadcastify_system_ref=1, name="Dispatch")
+    meta = uploaders.broadcastify_metadata(recording, target)
+    assert uploaders.broadcastify_form(recording, target, meta, 1, "key")["src"] == "456"
+    assert uploaders.rdio_form(recording, target, 11, "key")["source"] == "456"
+    assert json.loads(uploaders.clearcut_form(recording, target, "key")["source_list"]) == [
+        {"pos": 0, "src": 456, "time": 1000}
+    ]
 
 
 def test_upload_error_does_not_leak_response_body():

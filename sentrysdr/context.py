@@ -25,7 +25,7 @@ from sqlalchemy import delete, func, or_, select
 from . import aio
 from . import BUILD_ID, __version__, acars, capabilities, coverage, emergencies, health, keepalive, notify, pipelines, schedule, toneouts, uploaders
 from .config import Config
-from .engine import UNPLUGGED, MeasureError, Supervisor
+from .engine import UNPLUGGED, MeasureError, Supervisor, clean_unit_id
 from .live import LiveHub
 from .tuner_hub import TunerHub
 from .models import AcarsMessage, AuditLog, KeepAliveSchedule, PeerLink, ToneOut, ToneTable, TrackEmergency, UploadSystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
@@ -750,6 +750,7 @@ class Context:
                 frequency_hz=meta.get("frequency_hz", 0), modulation=meta.get("modulation", ""),
                 started_at=meta["started_at"], ended_at=meta["ended_at"], duration=meta["duration"],
                 rel_path=str(relative), size_bytes=destination.stat().st_size, tone=meta.get("tone"),
+                unit_id=clean_unit_id(meta.get("unit_id")),
             )
             target = session.get(Target, meta["target_id"]) if meta.get("target_id") else None
             pages = toneouts.clean_pages(meta.get("pages"))

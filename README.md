@@ -840,6 +840,14 @@ A digital target logs decoded control and status messages in **Recordings**. The
 
 SentrySDR tags each entry with the target, source, frequency, and time like a call. The entry has no audio, download, or transcript and is never uploaded. It shows **Data only - no voice** where a call's uploads would be. SentrySDR suppresses identical repeats from the same channel for 30 seconds. The entries follow the normal recording retention.
 
+### P25 unit IDs
+
+SentrySDR reads the P25 Phase 1 source/unit ID from voice frames and attaches it to the call. It shows the ID as **Unit** followed by the ID in **Recordings** and includes it in recording search.
+
+- **Sources:** SentrySDR reads standard group and unit-to-unit voice channel user messages from `dsd-fme`. It ignores zero and invalid IDs.
+- **Scope:** Unit IDs apply to single-channel P25 voice calls. Multi-channel SDRs support only analog NFM, FM, and AM channels, so they do not carry P25 unit IDs. Data-only packet entries do not carry them either.
+- **Uploads:** Broadcastify Calls receives the ID in `src`, RDIO Scanner in `source`, and ClearCut in `source_list`. Calls without a unit ID send `0` or `[]`, as before.
+
 ### Ports and firewall
 
 Open only the ports required by the deployment method and enabled features.

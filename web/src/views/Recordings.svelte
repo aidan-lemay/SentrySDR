@@ -203,7 +203,7 @@
 <form onsubmit={applyFilters}>
   <div class="search">
     <div class="pair">
-      <input type="search" bind:value={search} aria-label="Search recordings" placeholder="Target, source or transcript" />
+      <input type="search" bind:value={search} aria-label="Search recordings" placeholder="Target, source, unit or transcript" />
       <button class="main">Search</button>
       {#if filtered}<button type="button" onclick={clearFilters}>Clear</button>{/if}
     </div>
@@ -245,7 +245,9 @@
         <div class="small data-note"><strong>Data:</strong> {call.data_note}</div>
       {/if}
       <div class="small dim">
-        {call.source_name} on {call.node_name}{#if call.tone || call.tone_outs?.length} · {/if}
+        {call.source_name} on {call.node_name}{#if call.unit_id || call.tone || call.tone_outs?.length}{' · '}{/if}
+        {#if call.unit_id}<span class="mono small unit-chip" title="P25 unit ID">Unit {call.unit_id}</span>{/if}
+        {#if call.unit_id && (call.tone || call.tone_outs?.length)}{' · '}{/if}
         {#if call.tone}<a class="mono small tone-chip" href={`#/recordings?tone=${encodeURIComponent(call.tone)}`} title="Show only calls with this tone">{call.tone}</a>{/if}
         {#each call.tone_outs as page (page.at)}{#if page.id}<a class="small tone-chip" href={`#/recordings?tone_out=${page.id}`} title="Show only calls with this tone-out">{page.label}</a>{:else}<span class="small tone-chip" title="No named tone-out matched this page">{page.label}</span>{/if}{/each}
       </div>
@@ -296,6 +298,6 @@
 <Pager {offset} {total} size={PAGE} order={applied.order} onpage={(delta) => page(delta)} />
 
 <style>
-  .tone-chip { min-height: 0; margin-left: .3rem; padding: 0 .35rem; border: 1px solid var(--rule); border-radius: 1em; text-decoration: none; }
+  .tone-chip, .unit-chip { min-height: 0; margin-left: .3rem; padding: 0 .35rem; border: 1px solid var(--rule); border-radius: 1em; text-decoration: none; }
   .filter-link { color: inherit; text-decoration: underline; }  /* a channel's name: filters to its calls */
 </style>
