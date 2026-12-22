@@ -204,6 +204,9 @@ class Target(Base):
     tone_squelch: Mapped[str | None] = mapped_column(String(12), nullable=True)  # subaudible.clean_rule; None is off
     level_calls: Mapped[bool | None] = mapped_column(nullable=True)  # even out each call's level: pipelines.call_level_gain
     decode_tone_outs: Mapped[bool | None] = mapped_column(nullable=True)  # find QC2 and long-tone pages: toneouts.Detector
+    decode_mdc: Mapped[bool | None] = mapped_column(nullable=True)  # find MDC1200 unit ID bursts
+    decode_ge_star: Mapped[bool | None] = mapped_column(nullable=True)  # find GE-Star unit ID bursts
+    ge_star_format: Mapped[str | None] = mapped_column(String(1), nullable=True)  # GE-Star format A-P
     tone_table_id: Mapped[int | None] = mapped_column(ForeignKey("tone_tables.id"), nullable=True)  # which tone table names its pages; None is the default table
     tone_table: Mapped["ToneTable | None"] = relationship()
     clearcut_enabled: Mapped[bool] = mapped_column(default=False)

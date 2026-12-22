@@ -33,6 +33,7 @@ from sentrysdr.web import create_app
 from sentrysdr.web.routes_nodes import decode_live_frame
 
 from .conftest import ADMIN_EMAIL, add_user, client_for, make_config
+from .test_unitids import ge_star_samples, mdc_samples, pcm
 
 # Emits two bursts of PCM separated by a silent gap, like a squelch closing.
 FAKE_RTL_FM = """\
@@ -305,6 +306,64 @@ time.sleep(60)
     sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), calls)
     try:
         await sup.apply({"SER1": spec(modulation="p25p1")})
+        assert await wait_for(lambda: len(calls) == 1)
+        assert calls[0][0]["unit_id"] == "456"
+    finally:
+        await sup.shutdown()
+
+
+def test_unit_id_toggles_round_trip_through_specs():
+    single = spec(modulation="nfm", mdc=True, ge_star=True, ge_star_format="E")
+    assert (single["mdc"], single["ge_star"], single["ge_star_format"]) == (True, True, "E")
+    multi = pipelines.sanitize_spec({
+        **spec(modulation="nfm"), "kind": "multi", "rate": 250_000,
+        "multi": [{"recorder_id": 1, "target_id": 1, "frequency_hz": 444_444_000,
+                   "modulation": "nfm", "mdc": True, "ge_star": True, "ge_star_format": "C"}],
+    })
+    channel = multi["multi"][0]
+    assert (channel["mdc"], channel["ge_star"], channel["ge_star_format"]) == (True, True, "C")
+
+
+async def test_analog_call_decodes_unit_id_when_enabled(tmp_path):
+    samples = pcm(mdc_samples(456, offset=40, noise=200))
+    calls = []
+    cfg = make_config(tmp_path)
+
+    async def sink(meta, path):
+        calls.append(meta)
+
+    writer = engine.CallWriter(cfg, spec(modulation="nfm", mdc=True), "SER1", 16000, tmp_path, sink)
+    writer.feed_signaling(samples)
+    writer.write(b"\x00\x00" * 3200)  # 0.2 s of audio; enough for a call
+    assert await writer.finish() is True
+    assert calls[0]["unit_id"] == "456"
+
+
+async def test_analog_call_decodes_ge_star_when_enabled(tmp_path):
+    samples = pcm(ge_star_samples(12345, "B", offset=40, noise=200))
+    calls = []
+    cfg = make_config(tmp_path)
+
+    async def sink(meta, path):
+        calls.append(meta)
+
+    writer = engine.CallWriter(cfg, spec(modulation="nfm", ge_star=True, ge_star_format="B"),
+                               "SER1", 16000, tmp_path, sink)
+    writer.feed_signaling(samples)
+    writer.write(b"\x00\x00" * 3200)
+    assert await writer.finish() is True
+    assert calls[0]["unit_id"] == "12345"
+
+
+async def test_engine_analog_call_decodes_mdc_unit_id(tmp_path):
+    bins = tmp_path / "bin"
+    raw = tmp_path / "mdc.raw"
+    raw.write_bytes(pcm(mdc_samples(456, offset=40, noise=200)))
+    install_tool(bins, "rtl_fm", f"#!/usr/bin/env python3\nimport sys,time\nsys.stdout.buffer.write(open({str(raw)!r},'rb').read());sys.stdout.buffer.flush();time.sleep(60)\n")
+    calls = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), calls)
+    try:
+        await sup.apply({"SER1": spec(modulation="nfm", mdc=True)})
         assert await wait_for(lambda: len(calls) == 1)
         assert calls[0][0]["unit_id"] == "456"
     finally:

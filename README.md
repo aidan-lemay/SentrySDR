@@ -848,6 +848,16 @@ SentrySDR reads the P25 Phase 1 source/unit ID from voice frames and attaches it
 - **Scope:** Unit IDs apply to single-channel P25 voice calls. Multi-channel SDRs support only analog NFM, FM, and AM channels, so they do not carry P25 unit IDs. Data-only packet entries do not carry them either.
 - **Uploads:** Broadcastify Calls receives the ID in `src`, RDIO Scanner in `source`, and ClearCut in `source_list`. Calls without a unit ID send `0` or `[]`, as before.
 
+### MDC1200 and GE-Star unit IDs
+
+SentrySDR decodes MDC1200 and GE-Star analog unit ID bursts when you enable them on a target. It uses the same `unit_id` field, Recordings display, search, and upload fields as P25 unit IDs.
+
+- **Per-target toggles:** On the Targets page, tick **MDC1200**, **GE-Star**, or both under **Unit IDs**. Both options start off.
+- **GE-Star format:** Choose format A through P when GE-Star is on. Format B is the industry standard.
+- **Scope:** These formats apply to NFM and FM audio targets, including multi-channel SDRs. They do not run on AM, digital voice, or non-audio targets.
+- **Where to look:** SentrySDR scans the first and last second of each call for bursts. It stores one `unit_id` per call.
+- **Cost:** Disabled formats cost nothing. Enabled formats run only on calls for targets that selected them.
+
 ### Ports and firewall
 
 Open only the ports required by the deployment method and enabled features.
