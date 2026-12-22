@@ -23,7 +23,7 @@ from sqlalchemy import select
 from .. import BUILD_ID, __version__, aio, feeds, security, toneouts
 from ..config import SERIAL_RE
 from ..context import Context
-from ..engine import MeasureError
+from ..engine import MeasureError, clean_unit_id
 from ..models import Node, PeerLink, Recorder, Source, Target, User
 from .deps import admin_user, ctx_of, get_db, ip_of
 
@@ -202,6 +202,7 @@ def clean_meta(raw: dict, node: Node, db) -> dict:
             "recorder_name": str(raw.get("recorder_name", ""))[:120],
             "frequency_hz": int(raw.get("frequency_hz", 0)),
             "modulation": str(raw.get("modulation", ""))[:12],
+            "unit_id": clean_unit_id(raw.get("unit_id")),
             "started_at": float(raw["started_at"]),
             "ended_at": float(raw["ended_at"]),
             "duration": float(raw["duration"]),

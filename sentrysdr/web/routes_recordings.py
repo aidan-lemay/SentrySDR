@@ -36,7 +36,7 @@ def _view(recording: Recording, uploads: list[UploadJob] | None = None, words: l
         "modulation": recording.modulation, "started_at": recording.started_at,
         "ended_at": recording.ended_at, "duration": recording.duration,
         "size_bytes": recording.size_bytes, "protected": recording.protected,
-        "transcript": recording.transcript, "tone": recording.tone,
+        "transcript": recording.transcript, "tone": recording.tone, "unit_id": recording.unit_id,
         "tone_outs": [{**page, "label": toneouts.describe(page)} for page in recording.tone_outs or []],
         "data_only": bool(recording.data_only), "data_note": recording.data_note,
         "clearcut_system": recording.clearcut_system,
@@ -69,7 +69,7 @@ def list_recordings(
         conditions.append(or_(
             Recording.target_name.like(pattern, escape="\\"), Recording.source_name.like(pattern, escape="\\"),
             Recording.recorder_name.like(pattern, escape="\\"), Recording.transcript.like(pattern, escape="\\"),
-            Recording.data_note.like(pattern, escape="\\"),
+            Recording.data_note.like(pattern, escape="\\"), Recording.unit_id.like(pattern, escape="\\"),
         ))
     if call:
         conditions.append(Recording.id == call)

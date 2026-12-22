@@ -47,19 +47,31 @@ class UploadRejected(UploadError):
     """The destination refused this call for good, so retrying can't help."""
 
 
+def _unit_id(recording) -> int | None:
+    """The call's P25 source/unit ID, when it has one."""
+    value = getattr(recording, "unit_id", None)
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if 0 < number <= 0xFFFFFF else None
+
+
 def rdio_form(recording, target, system_id: int, api_key: str) -> dict[str, str]:
     started = datetime.fromtimestamp(recording.started_at, timezone.utc)
+    unit = _unit_id(recording)
     return {
         "key": api_key,
         "dateTime": started.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "system": str(system_id),
         "talkgroup": str(target.rdio_talkgroup),
         "frequency": str(recording.frequency_hz),
-        "source": "0",
+        "source": str(unit) if unit else "0",
     }
 
 
 def clearcut_form(recording, target, api_key: str) -> dict[str, str]:
+    unit = _unit_id(recording)
     return {
         "freq": str(recording.frequency_hz),
         "error_count": "0",
@@ -70,7 +82,7 @@ def clearcut_form(recording, target, api_key: str) -> dict[str, str]:
         "talkgroup_num": str(target.clearcut_id),
         "emergency": "0",
         "api_key": api_key,
-        "source_list": "[]",
+        "source_list": json.dumps([{"pos": 0, "src": unit, "time": int(recording.started_at)}]) if unit else "[]",
     }
 
 
@@ -159,13 +171,14 @@ def broadcastify_metadata(recording, target) -> dict:
 
 def broadcastify_form(recording, target, metadata: dict, system_id: int, api_key: str) -> dict[str, str]:
     """The fields in Broadcastify's API documentation, agreeing with the metadata file."""
+    unit = _unit_id(recording)
     return {
         "apiKey": api_key,
         "systemId": str(system_id),
         "callDuration": f"{recording.duration:.3f}",
         "ts": str(metadata["start_time"]),
         "tg": str(target.broadcastify_slot),
-        "src": "0",  # an analog channel has no unit ID
+        "src": str(unit) if unit else "0",  # analog calls have no unit ID
         "freq": f"{recording.frequency_hz / 1e6:.6f}",
         "enc": "m4a",
     }

@@ -258,6 +258,32 @@ class PcmFramer:
         return mixed.tobytes()
 
 
+P25_UNIT_PATTERNS = (
+    re.compile(r"\bGroup Voice Channel User\b.*?\bSource\s+(\d{1,8})\b", re.IGNORECASE),
+    re.compile(r"\bUnit to Unit Voice Channel User\b.*?\b(?:Source|SRC:)\s*(\d{1,8})\b", re.IGNORECASE),
+    re.compile(r"\bGroup Regroup Channel User\b.*?\b(?:Source|SRC:)\s*(\d{1,8})\b", re.IGNORECASE),
+)
+
+
+def clean_unit_id(value) -> str | None:
+    """A P25 24-bit source/unit ID as a string, or None for zero or invalid values."""
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return str(number) if 0 < number <= 0xFFFFFF else None
+
+
+def _p25_unit_id(text: str) -> str | None:
+    for pattern in P25_UNIT_PATTERNS:
+        found = pattern.search(text)
+        if found:
+            unit = clean_unit_id(found.group(1))
+            if unit:
+                return unit
+    return None
+
+
 class DecoderHeard:
     """A one-line summary of what a digital decoder last heard, from its stderr.
 
@@ -281,6 +307,8 @@ class DecoderHeard:
         self._sync_base = ""
         self._sync_has_detail = False
         self._fallback_at = 0.0
+        self.unit_id: str | None = None
+        self.unit_at = 0.0
 
     def _flush_packet(self) -> None:
         if not self._packet:
@@ -303,6 +331,9 @@ class DecoderHeard:
         text = re.sub(r"^\[?\d{1,2}:\d{2}:\d{2}\]?\s+", "", text).strip()
         if not text or text.startswith(("Sync: no sync", "Total ", "Exiting.")):
             return False
+        unit = _p25_unit_id(text)
+        if unit is not None:
+            self.unit_id, self.unit_at = unit, time.time()
         if text.startswith("Sync:"):
             self._flush_packet()
             now = time.time()
@@ -470,6 +501,7 @@ class CallWriter:
         self.toneouts = toneouts.Detector(rate) if spec.get("tone_outs") else None
         self.id = str(uuid.uuid4())
         self.started_at = time.time()
+        self.unit_id: str | None = None  # P25 source/unit ID, when the decoder reports one
         self.raw_path = tmp_dir / f"{self.id}.raw"
         self.handle = open(self.raw_path, "wb")
         self.bytes = 0
@@ -557,6 +589,8 @@ class CallWriter:
                 "ended_at": self.started_at + trimmed + self.duration,
                 "duration": self.duration,
             }
+            if self.unit_id is not None:
+                meta["unit_id"] = self.unit_id
             if tone is not None:
                 meta["tone"] = subaudible.label(tone)
             pages = self.toneouts.pages() if self.toneouts is not None else []
@@ -598,6 +632,7 @@ class Worker:
         self.level_watch: dict[int, list[float]] = {}  # multi-channel channels being measured: their levels, as they come
         self.load: float | None = None  # multi-channel: processing time over radio time, smoothed
         self._saving: set[asyncio.Task] = set()  # finished calls being encoded and stored
+        self._decoder_writer: CallWriter | None = None  # the active digital call, for decoder metadata
         # Serializes every stop→start pair, so apply, restart and a measurement resume can't
         # create two concurrent _run tasks for one serial.
         self._lifecycle = asyncio.Lock()
@@ -630,7 +665,12 @@ class Worker:
         self.sup.status(self.serial, self.snapshot())
 
     def _decoder_line(self, heard: DecoderHeard, line: str) -> None:
+        previous_unit_at = heard.unit_at
         fed = heard.feed(line)
+        if heard.unit_at != previous_unit_at and self._decoder_writer is not None:
+            writer = self._decoder_writer
+            if heard.unit_at >= writer.started_at - 0.5:
+                writer.unit_id = heard.unit_id
         for event in heard.take_events():
             self.sup.data(self.serial, self.spec or {}, event)
         if not fed:
@@ -972,6 +1012,8 @@ class Worker:
                     open_since = None
                     if writer:
                         self._save(writer)
+                        if self._decoder_writer is writer:
+                            self._decoder_writer = None
                         writer, shown = None, False
                     if self.error:
                         self._publish(error="")
@@ -985,6 +1027,9 @@ class Worker:
                 live = self.spec or spec
                 if writer is None:
                     writer = CallWriter(cfg, live, self.serial, rate, self.sup.tmp_dir, self.sup.call_sink)
+                    if heard is not None and heard.unit_id and heard.unit_at >= writer.started_at - 0.5:
+                        writer.unit_id = heard.unit_id
+                    self._decoder_writer = writer
                     shown = False
                 if writer.subaudio is not None and not digital:
                     writer.subaudio.feed(chunk)  # before the tone filter takes the tone out
@@ -1004,6 +1049,8 @@ class Worker:
                     self._publish(error=SQUELCH_STUCK_WARNING)
                 if writer.duration >= cfg.max_call_seconds:
                     self._save(writer)  # stuck carriers and continuous mode
+                    if self._decoder_writer is writer:
+                        self._decoder_writer = None
                     writer, shown = None, False
             await asyncio.gather(*(p.wait() for p in procs), return_exceptions=True)
             await _drained(*tasks)
@@ -1015,6 +1062,8 @@ class Worker:
                 task.cancel()
             if writer:
                 # Saved in its own task, which stop() waits for, so a retune or shutdown keeps it.
+                if self._decoder_writer is writer:
+                    self._decoder_writer = None
                 self._save(writer)
 
     async def _run_multi(self, index: int, spec: dict) -> str:
