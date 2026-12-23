@@ -56,8 +56,6 @@
           <li><a href={warning.page}>{warning.text}</a>{#if warning.acknowledge}{' '}<button type="button" class="warning-ack" onclick={() => acknowledge(warning)}>Acknowledge</button>{/if}</li>
         {/each}
       </ul>
-    {:else if warnings.length > 1}
-      <span class="small"> (show)</span>
     {/if}
     {#if admin}<a class="small warning-manage" href="#/admin?tab=warnings">Mute</a>{/if}
   </div>

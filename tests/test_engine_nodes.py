@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import socket
 import stat
 import sys
+import threading
 import textwrap
 import time
 import tomllib
@@ -25,12 +27,13 @@ from sentrysdr.config import Config
 from sentrysdr.context import Context
 from sentrysdr.engine import PcmFramer, Supervisor
 from sentrysdr.live import LiveHub, silence_needed
-from sentrysdr.models import Node, Recording
-from sentrysdr.slave import Slave, encode_live_frame, ws_url
+from sentrysdr.models import Node, Recorder, Recording, Source, Target
+from sentrysdr.slave import TRACKS_BUFFER_MAX, NodeRevoked, Slave, encode_live_frame, ws_url
 from sentrysdr.web import create_app
 from sentrysdr.web.routes_nodes import decode_live_frame
 
 from .conftest import ADMIN_EMAIL, add_user, client_for, make_config
+from .test_unitids import ge_star_samples, mdc_samples, pcm
 
 # Emits two bursts of PCM separated by a silent gap, like a squelch closing.
 FAKE_RTL_FM = """\
@@ -55,7 +58,7 @@ def install_tool(directory, name, source):
 def spec(**overrides):
     return pipelines.sanitize_spec({
         "recorder_id": 1, "recorder_name": "r", "source_id": 1, "source_name": "s", "target_id": 1,
-        "target_name": "K1ABC", "frequency_hz": 444_444_000, "modulation": "nfm", "squelch": 50, **overrides,
+        "target_name": "K1ABC", "frequency_hz": 444_444_000, "modulation": "nfm", "squelch": -41.1, **overrides,
     })
 
 
@@ -68,13 +71,13 @@ async def wait_for(condition, timeout=15.0):
     return False
 
 
-def supervisor(cfg, calls, pcm=None, statuses=None, tracks=None, devices=("SER1", "SER2")):
+def supervisor(cfg, calls, pcm=None, statuses=None, tracks=None, devices=("SER1", "SER2"), data=None):
     async def sink(meta, path):
         calls.append((meta, path.read_bytes()[:3], path.stat().st_size))
     return Supervisor(
         cfg, sink, pcm or (lambda *_: None), tracks or (lambda *_: None),
         (lambda serial, status: statuses.setdefault(serial, []).append(status)) if statuses is not None else (lambda *_: None),
-        enumerate_fn=lambda: list(devices),
+        enumerate_fn=lambda: list(devices), data_sink=data,
     )
 
 
@@ -114,6 +117,9 @@ async def test_call_shorter_than_minimum_discarded(tmp_path):
     sup = supervisor(make_config(tmp_path, bin_dirs=[bins], min_call_seconds=0.5), calls)
     await sup.apply({"SER1": spec()})
     await asyncio.sleep(1.0)
+    worker = sup.workers["SER1"]
+    # A blip shorter than min_call_seconds isn't a call: no ON AIR, no last activity.
+    assert not worker.in_call and worker.last_call_at is None
     await sup.shutdown()
     assert calls == []
 
@@ -193,6 +199,202 @@ async def test_digital_pipeline_pipes_tuner_into_decoder(tmp_path):
     assert await wait_for(lambda: len(calls) == 1)
     await sup.shutdown()
     assert calls[0][0]["modulation"] == "p25p1"
+
+
+def test_decoder_heard_reads_p25_unit_ids():
+    heard = engine.DecoderHeard()
+    assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; LDU1  Group Voice Channel User - Group 123 Source 456 LSD: 00 00")
+    assert heard.unit_id == "456" and heard.unit_at
+    assert heard.feed("15:49:57 Sync: +P25p1 NAC/CC: 415; LDU1  Unit to Unit Voice Channel User - Target 789 Source 321")
+    assert heard.unit_id == "321"
+    assert heard.feed("15:49:58 Sync: +P25p1 NAC/CC: 415; LDU1  Unit to Unit Voice Channel User - ExtendedTGT: 789; SRC: 654;")
+    assert heard.unit_id == "654"
+    assert heard.feed("15:49:59 Sync: +P25p1 NAC/CC: 415; LDU1  Group Voice Channel User - Group 123 Source 0")
+    assert heard.unit_id == "654"
+    assert engine.clean_unit_id("0") is None and engine.clean_unit_id("16777216") is None
+
+
+def test_decoder_heard_reports_complete_data_messages():
+    heard = engine.DecoderHeard()
+    assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.feed(" Network Status Broadcast TSBK - Abbreviated ")
+    assert heard.feed("  WACN [BB800] SYSID [280] NAC [19F]")
+    assert heard.feed("15:49:57 Sync: +P25p1 NAC/CC: 415;  TSBK")
+    events = heard.take_events()
+    assert len(events) == 1
+    assert events[0]["kind"] == "Network Status Broadcast"
+    assert "WACN [BB800] SYSID [280]" in events[0]["text"]
+    assert heard.take_events() == []
+
+    assert heard.feed(" Synchronization Broadcast")
+    assert heard.feed("  Date: 2026.12.07 Time: 20:41:07 UTC")
+    assert heard.feed("15:50:00 Sync: +P25p1 NAC/CC: 415;  TSBK")
+    events = heard.take_events()
+    assert len(events) == 1
+    assert events[0]["kind"] == "Synchronization Broadcast"
+    assert events[0]["text"].endswith("Date: 2026.12.07 Time: 20:41:07 UTC")
+
+
+def test_a_bare_control_sync_is_logged_periodically(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(engine.time, "time", lambda: clock[0])
+    heard = engine.DecoderHeard()
+    assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.take_events() == []
+    clock[0] += 31
+    assert heard.feed("15:50:27 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    events = heard.take_events()
+    assert len(events) == 1 and events[0]["kind"] == "Control channel"
+    assert "Site 004" in events[0]["text"]
+    clock[0] += 1
+    assert heard.feed("15:50:28 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.take_events() == []  # the 30-second floor holds across syncs
+
+
+def test_decoder_heard_summarizes_control_data():
+    heard = engine.DecoderHeard()
+    assert heard.feed("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.at
+    assert heard.note == "P25p1 · WACN BB800 · SYS 280 · NAC 415 · RFSS 005 · Site 004 · TSBK"
+    assert heard.feed(" Synchronization Broadcast")
+    assert heard.feed("  Date: 2026.12.07 Time: 20:41:07 UTC")
+    assert heard.note.endswith("2026.12.07 20:41:07 UTC")
+    assert heard.feed("15:50:00 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK")
+    assert heard.feed("  MFID 90 (Moto); Opcode: 0E; 0000000000000000")
+    assert "MFID 90" in heard.note and heard.note.endswith("2026.12.07 20:41:07 UTC")
+    assert not heard.feed("Sync: no sync")
+
+
+async def test_digital_data_messages_are_emitted(tmp_path):
+    bins = tmp_path / "bin"
+    install_tool(bins, "rtl_fm", "#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+    install_tool(bins, "dsd-fme", """#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK\\n")
+sys.stderr.write(" Network Status Broadcast TSBK - Abbreviated\\n")
+sys.stderr.write("  WACN [BB800] SYSID [280] NAC [19F]\\n")
+sys.stderr.flush()
+time.sleep(1.1)
+sys.stderr.write("15:49:57 Sync: +P25p1 NAC/CC: 415;  TSBK\\n")
+sys.stderr.flush()
+time.sleep(60)
+""")
+    events = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [],
+                     data=lambda serial, spec, event: events.append(event))
+    try:
+        await sup.apply({"SER1": spec(modulation="p25p1")})
+        assert await wait_for(lambda: any(e.get("kind") == "Network Status Broadcast" for e in events))
+        assert any("WACN [BB800] SYSID [280]" in e["text"] for e in events)
+    finally:
+        await sup.shutdown()
+
+
+async def test_p25_voice_call_keeps_unit_id(tmp_path):
+    bins = tmp_path / "bin"
+    install_tool(bins, "rtl_fm", "#!/usr/bin/env python3\nimport sys,time\nsys.stdout.buffer.write(b'\\x10\\x00'*3200);sys.stdout.buffer.flush();time.sleep(60)\n")
+    install_tool(bins, "dsd-fme", """#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; LDU1  Group Voice Channel User - Group 123 Source 456 LSD: 00 00\\n")
+sys.stderr.flush()
+data = sys.stdin.buffer.read(6400)
+sys.stdout.buffer.write(data)
+sys.stdout.buffer.flush()
+time.sleep(60)
+""")
+    calls = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), calls)
+    try:
+        await sup.apply({"SER1": spec(modulation="p25p1")})
+        assert await wait_for(lambda: len(calls) == 1)
+        assert calls[0][0]["unit_id"] == "456"
+    finally:
+        await sup.shutdown()
+
+
+def test_unit_id_toggles_round_trip_through_specs():
+    single = spec(modulation="nfm", mdc=True, ge_star=True, ge_star_format="E")
+    assert (single["mdc"], single["ge_star"], single["ge_star_format"]) == (True, True, "E")
+    multi = pipelines.sanitize_spec({
+        **spec(modulation="nfm"), "kind": "multi", "rate": 250_000,
+        "multi": [{"recorder_id": 1, "target_id": 1, "frequency_hz": 444_444_000,
+                   "modulation": "nfm", "mdc": True, "ge_star": True, "ge_star_format": "C"}],
+    })
+    channel = multi["multi"][0]
+    assert (channel["mdc"], channel["ge_star"], channel["ge_star_format"]) == (True, True, "C")
+
+
+async def test_analog_call_decodes_unit_id_when_enabled(tmp_path):
+    samples = pcm(mdc_samples(456, offset=40, noise=200))
+    calls = []
+    cfg = make_config(tmp_path)
+
+    async def sink(meta, path):
+        calls.append(meta)
+
+    writer = engine.CallWriter(cfg, spec(modulation="nfm", mdc=True), "SER1", 16000, tmp_path, sink)
+    writer.feed_signaling(samples)
+    writer.write(b"\x00\x00" * 3200)  # 0.2 s of audio; enough for a call
+    assert await writer.finish() is True
+    assert calls[0]["unit_id"] == "456"
+
+
+async def test_analog_call_decodes_ge_star_when_enabled(tmp_path):
+    samples = pcm(ge_star_samples(12345, "B", offset=40, noise=200))
+    calls = []
+    cfg = make_config(tmp_path)
+
+    async def sink(meta, path):
+        calls.append(meta)
+
+    writer = engine.CallWriter(cfg, spec(modulation="nfm", ge_star=True, ge_star_format="B"),
+                               "SER1", 16000, tmp_path, sink)
+    writer.feed_signaling(samples)
+    writer.write(b"\x00\x00" * 3200)
+    assert await writer.finish() is True
+    assert calls[0]["unit_id"] == "12345"
+
+
+async def test_engine_analog_call_decodes_mdc_unit_id(tmp_path):
+    bins = tmp_path / "bin"
+    raw = tmp_path / "mdc.raw"
+    raw.write_bytes(pcm(mdc_samples(456, offset=40, noise=200)))
+    install_tool(bins, "rtl_fm", f"#!/usr/bin/env python3\nimport sys,time\nsys.stdout.buffer.write(open({str(raw)!r},'rb').read());sys.stdout.buffer.flush();time.sleep(60)\n")
+    calls = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), calls)
+    try:
+        await sup.apply({"SER1": spec(modulation="nfm", mdc=True)})
+        assert await wait_for(lambda: len(calls) == 1)
+        assert calls[0][0]["unit_id"] == "456"
+    finally:
+        await sup.shutdown()
+
+
+async def test_digital_data_updates_status_without_a_call(tmp_path):
+    bins = tmp_path / "bin"
+    install_tool(bins, "rtl_fm", "#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+    install_tool(bins, "dsd-fme", """#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("15:49:56 Sync: +P25p1 WACN: BB800; SYS: 280; NAC/CC: 415; RFSS: 005; Site: 004;  TSBK\\n")
+sys.stderr.write(" Synchronization Broadcast\\n")
+sys.stderr.write("  Date: 2026.12.07 Time: 20:41:07 UTC\\n")
+sys.stderr.flush()
+time.sleep(1.1)
+sys.stderr.write("15:49:57 Sync: +P25p1 NAC/CC: 415;  TSBK\\n")
+sys.stderr.flush()
+time.sleep(60)
+""")
+    calls, statuses = [], {}
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), calls, statuses=statuses)
+    try:
+        await sup.apply({"SER1": spec(modulation="p25p1")})
+        assert await wait_for(lambda: any(
+            s.get("heard", "").endswith("20:41:07 UTC") for s in statuses.get("SER1", [])))
+        assert statuses["SER1"][-1]["last_heard_at"]
+        assert "WACN BB800" in statuses["SER1"][-1]["heard"]
+        assert calls == []
+    finally:
+        await sup.shutdown()
 
 
 async def test_ais_pipeline_publishes_vessels(tmp_path):
@@ -505,6 +707,62 @@ async def test_slave_enrols_records_and_uploads_to_master(tmp_path, free_port):
         await master_task
 
 
+async def test_tracks_are_buffered_while_the_link_is_down(tmp_path, caplog):
+    slave = Slave(make_config(tmp_path, role="slave", serials=["FIELD1"]), enumerate_fn=lambda: ["FIELD1"])
+    assert slave.outgoing is None
+
+    # Stored products survive a master restart; live data does not.
+    slave._on_tracks("acars", "FIELD1", {"text": "first"})
+    slave._on_tracks("acars", "FIELD1", {"text": "second"})
+    slave._on_pcm("FIELD1", b"\x00" * 64, 24_000)
+    slave._on_tuner("FIELD1", "frame", b"x")
+    assert [json.loads(m)["data"]["text"] for m in slave.tracks_buffer] == ["first", "second"]
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await slave._flush_tracks(send)
+    assert [json.loads(m)["data"]["text"] for m in sent] == ["first", "second"]
+    assert not slave.tracks_buffer
+
+    # The buffer is bounded; the oldest messages drop with a warning.
+    with caplog.at_level(logging.WARNING, logger="sentrysdr.slave"):
+        for i in range(TRACKS_BUFFER_MAX + 5):
+            slave._on_tracks("acars", "FIELD1", {"text": f"m{i}"})
+    assert len(slave.tracks_buffer) == TRACKS_BUFFER_MAX
+    assert json.loads(slave.tracks_buffer[0])["data"]["text"] == "m5"  # the five oldest dropped
+    assert any("tracks buffer full" in record.message for record in caplog.records)
+
+    # Once the link is back, live tracks go straight through again.
+    slave.outgoing = asyncio.Queue(512)
+    slave._on_tracks("acars", "FIELD1", {"text": "live"})
+    assert json.loads(slave.outgoing.get_nowait())["data"]["text"] == "live"
+
+
+async def test_revocation_stops_the_slave(tmp_path):
+    slave = Slave(make_config(tmp_path, role="slave", serials=["FIELD1"]), enumerate_fn=lambda: ["FIELD1"])
+    slave.key_file.write_text("dead-key")
+    with pytest.raises(NodeRevoked):
+        await slave.handle_message({"t": "revoked"})
+    assert not slave.key_file.exists()
+
+
+async def test_revocation_is_terminal_for_run(tmp_path, monkeypatch):
+    slave = Slave(make_config(tmp_path, role="slave", serials=["FIELD1"]), enumerate_fn=lambda: ["FIELD1"])
+    slave.key_file.write_text("dead-key")
+
+    async def fake_link(key):
+        slave.outgoing = asyncio.Queue(512)
+        await slave.handle_message({"t": "revoked"})
+
+    monkeypatch.setattr(slave, "_link_once", fake_link)
+    with pytest.raises(NodeRevoked):  # run() exits instead of retrying the dead key forever
+        await slave.run()
+    assert not slave.key_file.exists()
+
+
 def fake_node(ctx, serials=("FIELD1",)):
     from sentrysdr import security
     key = security.new_token()
@@ -535,6 +793,33 @@ def test_call_upload_validation(ctx, app):
     assert upload(client, key, call_meta(id="../../etc/passwd")).status_code == 422
     assert upload(client, key, call_meta(), audio=b"<script>alert(1)</script>").status_code == 422
     assert upload(client, key, "not json").status_code == 422
+
+
+def test_call_upload_target_must_belong_to_that_source(ctx, app):
+    key = fake_node(ctx)
+    client = client_for(app)
+    with ctx.db() as session:
+        node = session.query(Node).filter_by(name="n").one()
+        source = Source(node_id=node.id, serial="FIELD1", name="Field")
+        target = Target(name="Borrowed", frequency_hz=155_000_000)
+        session.add_all([source, target])
+        session.commit()
+        source_id, target_id = source.id, target.id
+    assert upload(client, key, call_meta(target_id=target_id, source_id=source_id)).status_code == 403
+    with ctx.db() as session:
+        session.add(Recorder(name="Field", source_id=source_id, target_id=target_id))
+        session.commit()
+    assert upload(client, key, call_meta(target_id=target_id, source_id=source_id)).status_code == 200
+
+
+def test_call_upload_keeps_valid_p25_unit_id(ctx, app):
+    key = fake_node(ctx)
+    client = client_for(app)
+    assert upload(client, key, call_meta(unit_id="456")).status_code == 200
+    assert upload(client, key, call_meta(unit_id="not-an-id")).status_code == 200
+    with ctx.db() as session:
+        units = sorted(row.unit_id or "" for row in session.query(Recording).all())
+    assert units == ["", "456"]
 
 
 def test_call_upload_is_idempotent(ctx, app):
@@ -658,13 +943,13 @@ async def run_stuck(tmp_path, monkeypatch, **spec_overrides):
 
 
 async def test_warns_when_squelch_stays_open_then_clears(tmp_path, monkeypatch):
-    history = await run_stuck(tmp_path, monkeypatch, squelch=60)
+    history = await run_stuck(tmp_path, monkeypatch, squelch=-39.6)
     assert engine.SQUELCH_STUCK_WARNING in history
     assert history[-1] == ""
 
 
 async def test_no_warning_for_continuous_recording(tmp_path, monkeypatch):
-    assert engine.SQUELCH_STUCK_WARNING not in await run_stuck(tmp_path, monkeypatch, squelch=0)
+    assert engine.SQUELCH_STUCK_WARNING not in await run_stuck(tmp_path, monkeypatch, squelch=None)
 
 
 # --- the measure command -------------------------------------------------------
@@ -687,7 +972,7 @@ def test_measure_prints_a_suggestion(tmp_path, monkeypatch, capsys):
     cfg = measure_cfg(tmp_path, FAKE_RAW)
     assert cmd_measure(cfg, "SER1", 444.85, "nfm", None, 0, 1.0) == 0
     out = capsys.readouterr().out
-    assert "typical 64" in out and "Suggested squelch: 128" in out
+    assert "typical -39 dB" in out and "Suggested squelch: -33 dB" in out
 
 
 def test_measure_refuses_an_unlisted_sdr(tmp_path, capsys):
@@ -733,7 +1018,7 @@ async def test_measure_saves_the_call_then_resumes_the_assignment(tmp_path, monk
         assert await wait_for(lambda: statuses.get("SER1") and statuses["SER1"][-1]["in_call"])
         await asyncio.sleep(0.8)
         result = await sup.measure("SER1", **MEASURE)
-        assert result["typical"] == 64 and result["suggested"] == 128 and result["moved"] is False
+        assert result["typical"] == -39.0 and result["suggested"] == -33.0 and result["moved"] is False
         assert "measuring" in [s["state"] for s in statuses["SER1"]]
         assert len(calls) == 1  # the interrupted call was kept
         assert await wait_for(lambda: statuses["SER1"][-1]["state"] == "listening" and statuses["SER1"][-1]["in_call"])
@@ -786,7 +1071,7 @@ if not os.path.exists({str(marker)!r}):
 if "raw" in sys.argv:""")
     sup, _, _ = measuring_sup(tmp_path, monkeypatch, tool)
     try:
-        assert (await sup.measure("SER1", **MEASURE))["typical"] == 64
+        assert (await sup.measure("SER1", **MEASURE))["typical"] == -39.0
     finally:
         await sup.shutdown()
 
@@ -821,7 +1106,7 @@ async def test_slave_answers_a_measure_request_and_rejects_bad_ones(tmp_path, mo
     try:
         await slave.handle_message({"t": "measure", "id": "a1", "serial": "FIELD1", **MEASURE})
         reply = json.loads(await asyncio.wait_for(slave.outgoing.get(), 15))
-        assert reply["t"] == "measure_result" and reply["id"] == "a1" and reply["ok"] and reply["result"]["typical"] == 64
+        assert reply["t"] == "measure_result" and reply["id"] == "a1" and reply["ok"] and reply["result"]["typical"] == -39.0
         for bad in ({"serial": "OTHER", **MEASURE}, {"serial": "FIELD1", **MEASURE, "modulation": "x; rm"}):
             await slave.handle_message({"t": "measure", "id": "a2", **bad})
             reply = json.loads(await asyncio.wait_for(slave.outgoing.get(), 15))
@@ -905,11 +1190,12 @@ async def test_changing_volume_applies_without_retuning(tmp_path):
     cfg = make_config(tmp_path, bin_dirs=[tmp_path / "bin"])
     sup = supervisor(cfg, calls, pcm=lambda serial, data, rate: chunks.append(data), statuses=statuses)
     try:
-        await sup.apply({"SER1": spec()})
+        # AM: FM's own filters (DC out, de-emphasis) would change these samples whatever the volume.
+        await sup.apply({"SER1": spec(modulation="am")})
         assert await wait_for(lambda: len(chunks) > 2)
         pid = (tmp_path / "bin" / "rtl_fm.pid").read_text()
         assert chunks[-1][:2] == b"\x10\x00"
-        await sup.apply({"SER1": spec(volume_db=12)})
+        await sup.apply({"SER1": spec(modulation="am", volume_db=12)})
         chunks.clear()
         assert await wait_for(lambda: len(chunks) > 40)
         assert chunks[-1][:2] != b"\x10\x00"  # DC is removed once boosted
@@ -1040,6 +1326,7 @@ async def test_reset_note_reaches_the_sources_page(ctx, admin):
 # --- detecting a stick's tuner --------------------------------------------------
 FAKE_RTL_TEST = """#!/usr/bin/env python3
 import sys
+import threading
 sys.stderr.write("Found 1 device(s):\\nUsing device 0: Generic RTL2832U OEM\\nFound Rafael Micro R828D tuner\\n")
 sys.stderr.write("Supported gain values (3): 0.0 19.7 49.6 \\nNo E4000 tuner found, aborting.\\n")
 """
@@ -1104,7 +1391,7 @@ async def test_acars_worker_passes_messages_on(tmp_path):
     got = []
     sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [], tracks=lambda kind, serial, data: got.append((kind, serial, data)))
     try:
-        await sup.apply({"SER1": spec(kind="acars", modulation="acars", frequency_hz=130_025_000, squelch=0,
+        await sup.apply({"SER1": spec(kind="acars", modulation="acars", frequency_hz=130_025_000, squelch=None,
                                       channels=[130_025_000, 131_550_000], gain_db=40.2)})
         assert await wait_for(lambda: got)
         await asyncio.sleep(0.3)
@@ -1118,7 +1405,7 @@ async def test_acars_worker_passes_messages_on(tmp_path):
 
 
 # --- feed connection checks -------------------------------------------------------
-def test_established_connections_are_found_and_sorted(tmp_path):
+async def test_established_connections_are_found_and_sorted(tmp_path):
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen()
@@ -1130,7 +1417,7 @@ def test_established_connections_are_found_and_sorted(tmp_path):
         sup = supervisor(cfg, [])
         worker = sup.workers["SER1"]
         # In this process the client looks like an outbound feed, and the accepted side like a local reader.
-        worker._check_feeds(os.getpid(), {"adsbx": {"127.0.0.1"}, "adsb_fi": {"192.0.2.1"}}, port)
+        await worker._check_feeds(os.getpid(), {"adsbx": {"127.0.0.1"}, "adsb_fi": {"192.0.2.1"}}, port)
         assert worker.feed_status["aggregators"] == {"adsbx": True, "adsb_fi": False}
         assert worker.feed_status["local_clients"] == 1
         assert worker.snapshot()["feeds"] == worker.feed_status
@@ -1170,10 +1457,31 @@ def test_acars_floods_are_capped(ctx, monkeypatch):
     assert len(stored) == 5
 
 
+def test_slave_data_messages_become_data_only_recordings(ctx):
+    from sentrysdr.web.routes_nodes import handle_agent_message
+    with ctx.db() as session:
+        node = Node(id=7, name="field", status="active", serials=["S"])
+        source = Source(node_id=7, serial="S", name="Control")
+        target = Target(name="P25 control", frequency_hz=452_075_000, modulation="p25p1")
+        session.add_all([node, source, target])
+        session.flush()
+        session.add(Recorder(name="Control", source_id=source.id, target_id=target.id))
+        session.commit()
+        target_id = target.id
+    handle_agent_message(ctx, 7, ["S"], {"t": "data", "serial": "S", "data": {
+        "at": time.time(), "target_id": target_id,
+        "note": "Network Status Broadcast · WACN [BB800] SYSID [280] Site [004]"}})
+    with ctx.db() as session:
+        row = session.query(Recording).one()
+        assert row.data_only is True and row.data_note.startswith("Network Status Broadcast")
+        assert row.target_name == "P25 control" and row.size_bytes == 0
+
+
 def test_slave_times_are_checked(ctx):
     from sentrysdr.web.routes_nodes import handle_agent_message, _epoch
-    handle_agent_message(ctx, 7, ["S"], {"t": "status", "sources": {"S": {"state": "x", "last_call_at": "nan", "call_started": "<b>"}}})
+    handle_agent_message(ctx, 7, ["S"], {"t": "status", "sources": {"S": {"state": "x", "last_call_at": "nan", "call_started": "<b>", "last_heard_at": 1.7e9, "heard": "P25p1"}}})
     assert ctx.status[(7, "S")]["last_call_at"] is None and ctx.status[(7, "S")]["call_started"] is None
+    assert ctx.status[(7, "S")]["last_heard_at"] == 1.7e9 and ctx.status[(7, "S")]["heard"] == "P25p1"
     assert _epoch(1.7e9) == 1.7e9 and _epoch(float("inf")) is None and _epoch(-5) is None
 
 
@@ -1231,7 +1539,7 @@ async def test_rtl_tcp_worker_reports_clients(tmp_path, monkeypatch):
     sup = supervisor(cfg, [])
     worker = sup.workers["SER1"]
     try:
-        await sup.apply({"SER1": spec(kind="rtltcp", modulation="rtltcp", frequency_hz=162_550_000, squelch=0, rtl_tcp_port=port)})
+        await sup.apply({"SER1": spec(kind="rtltcp", modulation="rtltcp", frequency_hz=162_550_000, squelch=None, rtl_tcp_port=port)})
         assert await wait_for(lambda: worker.state == "listening")
         assert worker.rtl_tcp == {"address": f"127.0.0.1:{port}", "client": False}
         await asyncio.sleep(0.5)
@@ -1251,7 +1559,7 @@ async def test_going_idle_clears_old_feed_and_rtl_tcp_status(tmp_path):
     sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [])
     worker = sup.workers["SER1"]
     try:
-        await sup.apply({"SER1": spec(kind="rtltcp", modulation="rtltcp", frequency_hz=162_550_000, squelch=0, rtl_tcp_port=31251)})
+        await sup.apply({"SER1": spec(kind="rtltcp", modulation="rtltcp", frequency_hz=162_550_000, squelch=None, rtl_tcp_port=31251)})
         assert await wait_for(lambda: worker.rtl_tcp)
         worker.feed_status = {"aggregators": {"adsbx": False}}
         await sup.apply({"SER1": None})
@@ -1351,3 +1659,187 @@ async def test_slave_obeys_restart_messages(tmp_path, monkeypatch):
     await asyncio.sleep(1.3)
     assert restarted == ["FIELD1"] and killed == [signal.SIGTERM]
     await slave.supervisor.shutdown()
+
+
+# --- delivery bool and track/ingest threading --------------------------------
+def test_outbox_full_drops_and_tuner_send_reports_it(ctx):
+    from sentrysdr.web.routes_nodes import NodeLink
+    link = NodeLink(ctx, 7, None)
+    assert link.send({"t": "live", "serial": "S", "on": True}) is True
+    full = asyncio.Queue(1)
+    full.put_nowait("queued")
+    link.outbox = full
+    assert link.send({"t": "x"}) is False
+    assert ctx._tuner_send(9, "S", {"op": "center", "hz": 1}) is False  # no link at all
+    ctx.node_links[7] = link
+    link.outbox = asyncio.Queue(1)
+    assert ctx._tuner_send(7, "S", {"op": "center", "hz": 1}) is True
+    link.outbox = full
+    assert ctx._tuner_send(7, "S", {"op": "center", "hz": 1}) is False
+
+
+async def test_acars_ingest_runs_off_the_loop(ctx, monkeypatch):
+    done = threading.Event()
+    seen = []
+    monkeypatch.setattr(ctx, "ingest_acars", lambda *args: (seen.append(threading.current_thread()), done.set()))
+    ctx.loop = asyncio.get_running_loop()
+    ctx.update_tracks("acars", 7, "S", {"message": {"text": "hi"}})
+    await asyncio.to_thread(done.wait, 5)
+    assert seen and seen[0] is not threading.main_thread()
+
+
+def test_tracks_survive_concurrent_update_and_read(ctx, monkeypatch):
+    monkeypatch.setattr(ctx.trails, "add", lambda *args: None)
+    monkeypatch.setattr(ctx.emergencies, "check", lambda *args: None)
+    monkeypatch.setattr(ctx, "_widen_coverage", lambda *args: None)
+    stop = threading.Event()
+    errors, written = [], []
+
+    def writer():
+        n = 0
+        while not stop.is_set():
+            ctx.update_tracks("adsb", 1, "S", {"aircraft": [{"hex": f"{n % 50:06x}"}]})
+            n += 1
+        written.append(n)
+
+    def reader():
+        try:
+            for _ in range(300):
+                ctx.current_tracks("adsb")
+        except Exception as exc:  # e.g. 'dictionary changed size during iteration'
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(4)] + [threading.Thread(target=writer) for _ in range(4)]
+    for t in threads:
+        t.start()
+    time.sleep(0.2)
+    stop.set()
+    for t in threads:
+        t.join(10)
+    assert errors == [] and len(written) == 4 and all(n > 0 for n in written)
+
+
+# --- a dead live encoder is replaced ------------------------------------------------
+async def test_a_dead_live_encoder_is_replaced(tmp_path):
+    """The encoder exiting must not leave the stream wedged: a new one takes over and the
+    subscriber keeps listening."""
+    hub = LiveHub(make_config(tmp_path))
+    queue = await hub.subscribe("k")
+    stream = hub.streams["k"]
+    stream.proc.kill()
+    await asyncio.wait_for(stream.proc.wait(), 5)
+    hub.feed("k", b"\1\0" * 2048, 16000)
+    try:
+        chunk = await asyncio.wait_for(queue.get(), 10)  # the new encoder's output reaches the same subscriber
+        assert chunk
+    finally:
+        await hub.unsubscribe("k", queue)
+
+
+# --- the stop→start race -------------------------------------------------------------
+async def test_concurrent_restarts_leave_one_run_task(tmp_path):
+    """Two restarts at once must not leave two _run tasks for one serial."""
+    sup = supervisor(make_config(tmp_path, bin_dirs=[tmp_path / "none"]), [])
+    worker = sup.workers["SER1"]
+    worker.spec = spec()
+    worker.task = asyncio.create_task(worker._run(worker.spec), name="sdr-SER1")
+    try:
+        await asyncio.gather(worker.restart(), worker.restart())
+        await asyncio.sleep(0.1)
+        running = [t for t in asyncio.all_tasks() if t.get_name() == "sdr-SER1"]
+        assert len(running) == 1 and running[0] is worker.task
+    finally:
+        await worker.stop()
+
+
+# --- 978 UAT ----------------------------------------------------------------
+def test_uat_specs_round_trip_through_sanitize():
+    alone = spec(kind="adsb", modulation="uat", frequency_hz=978_000_000, rtl_tcp_port=2001, own_readsb=True)
+    assert alone["own_readsb"] is True and alone["rtl_tcp_port"] == 2001
+    merged = spec(kind="adsb", modulation="adsb", frequency_hz=1_090_000_000, uat_in=2001)
+    assert merged["uat_in"] == 2001 and merged["own_readsb"] is False and merged["rtl_tcp_port"] is None
+    with pytest.raises(pipelines.SpecError):
+        spec(kind="adsb", modulation="uat", frequency_hz=978_000_000)  # no port to serve on
+    with pytest.raises(pipelines.SpecError):
+        spec(kind="adsb", modulation="adsb", frequency_hz=1_090_000_000, uat_in=99)  # not a usable port
+    other = spec(kind="ais", modulation="ais", frequency_hz=162_000_000, uat_in=2001, own_readsb=True)
+    assert other["uat_in"] is None and other["own_readsb"] is False  # only ADS-B carries 978 wiring
+
+
+def _uat_tools(bins, dump_runs, readsb_runs, aircraft=None):
+    install_tool(bins, "dump978-fa", textwrap.dedent(f"""\
+        #!/usr/bin/env python3
+        import sys, time
+        with open({str(dump_runs)!r}, "a") as f:
+            f.write(" ".join(sys.argv[1:]) + "\\n")
+        time.sleep(60)
+        """))
+    planes = ""
+    if aircraft is not None:  # the fake readsb publishes aircraft, as the real one's json does
+        planes = ('out = sys.argv[sys.argv.index("--write-json") + 1]\n'
+                  f'json.dump({{"aircraft": {aircraft!r}}}, open(out + "/aircraft.json", "w"))')
+    install_tool(bins, "readsb", textwrap.dedent(f"""\
+        #!/usr/bin/env python3
+        import json, sys, time
+        with open({str(readsb_runs)!r}, "a") as f:
+            f.write(" ".join(sys.argv[1:]) + "\\n")
+        PLANES
+        time.sleep(60)
+        """).replace("PLANES", planes))
+
+
+async def test_uat_and_1090_on_one_machine_share_one_readsb(tmp_path):
+    """One machine, one aircraft decoder: the 1090 receiver's readsb ingests its 978 sibling."""
+    bins = tmp_path / "bin"
+    dump_runs, readsb_runs = tmp_path / "dump.log", tmp_path / "readsb.log"
+    _uat_tools(bins, dump_runs, readsb_runs)
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [])
+    try:
+        await sup.apply({"SER1": spec(kind="adsb", modulation="adsb", frequency_hz=1_090_000_000, uat_in=2001),
+                         "SER2": spec(kind="adsb", modulation="uat", frequency_hz=978_000_000,
+                                      rtl_tcp_port=2001, gain_db=42.0)})
+        assert await wait_for(lambda: dump_runs.exists() and readsb_runs.exists())
+        await asyncio.sleep(0.3)
+        assert readsb_runs.read_text().count("\n") == 1  # only the 1090 receiver's
+        assert "--net-connector 127.0.0.1,2001,uat_in" in readsb_runs.read_text()
+        dump = dump_runs.read_text()
+        assert "--sdr driver=rtlsdr,serial=SER2" in dump and "--raw-port 127.0.0.1:2001" in dump
+        assert "--sdr-gain 42" in dump and "--sdr-auto-gain" not in dump
+    finally:
+        await sup.shutdown()
+
+
+async def test_a_uat_receiver_alone_decodes_aircraft_of_its_own(tmp_path):
+    bins = tmp_path / "bin"
+    dump_runs, readsb_runs = tmp_path / "dump.log", tmp_path / "readsb.log"
+    _uat_tools(bins, dump_runs, readsb_runs, aircraft=[{"hex": "uat123", "lat": 1, "lon": 2}])
+    tracks = []
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [], tracks=lambda *a: tracks.append(a))
+    try:
+        await sup.apply({"SER1": spec(kind="adsb", modulation="uat", frequency_hz=978_000_000,
+                                      rtl_tcp_port=2001, own_readsb=True)})
+        assert await wait_for(lambda: tracks)
+        line = readsb_runs.read_text().splitlines()[-1]
+        assert "--net-only" in line and "--net-connector 127.0.0.1,2001,uat_in" in line
+        assert tracks[0][2]["aircraft"][0]["hex"] == "uat123"
+        assert "--sdr-auto-gain" in dump_runs.read_text()
+    finally:
+        await sup.shutdown()
+
+
+async def test_a_new_978_sibling_restarts_the_1090_readsb_with_its_port(tmp_path):
+    bins = tmp_path / "bin"
+    dump_runs, readsb_runs = tmp_path / "dump.log", tmp_path / "readsb.log"
+    _uat_tools(bins, dump_runs, readsb_runs)
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [])
+    adsb = dict(kind="adsb", modulation="adsb", frequency_hz=1_090_000_000)
+    uat = dict(kind="adsb", modulation="uat", frequency_hz=978_000_000, rtl_tcp_port=2001)
+    try:
+        await sup.apply({"SER1": spec(**adsb)})
+        assert await wait_for(lambda: readsb_runs.exists() and readsb_runs.read_text().count("\n") == 1)
+        assert "uat_in" not in readsb_runs.read_text()
+        await sup.apply({"SER1": spec(**adsb, uat_in=2001), "SER2": spec(**uat)})
+        assert await wait_for(lambda: readsb_runs.read_text().count("\n") == 2)
+        assert "--net-connector 127.0.0.1,2001,uat_in" in readsb_runs.read_text().splitlines()[-1]
+    finally:
+        await sup.shutdown()

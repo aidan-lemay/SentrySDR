@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
+import re
 import sqlite3
 import subprocess
 import time
@@ -17,10 +19,10 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from sentrysdr import capabilities, feeds, pipelines, schedule, sdr, uploaders
+from sentrysdr import capabilities, feeds, keepalive, pipelines, schedule, sdr, uploaders
 from sentrysdr.context import BROADCASTIFY_RETRY_SECONDS, UPLOAD_MAX_ATTEMPTS, Context
 from sentrysdr.engine import MeasureError, VolumeControl, merge_ais_message
-from sentrysdr.models import AcarsMessage, Antenna, AuditLog, BroadcastifySystem, Node, Recorder, Recording, SdrProfile, Source, Target, UploadJob, make_session_factory
+from sentrysdr.models import AcarsMessage, Antenna, AuditLog, UploadSystem, KeepAliveFire, KeepAliveSchedule, Node, Recorder, Recording, SdrProfile, Source, Target, UploadJob, make_session_factory
 
 from .conftest import ADMIN_EMAIL, PASSWORD, add_user, client_for
 
@@ -103,6 +105,33 @@ def test_duplicate_source_refused(admin):
 def test_all_sources_visible_to_any_user(admin, listener):
     make_source(admin)
     assert [s["name"] for s in listener.get("/api/sources").json()] == ["Source 1"]
+
+
+def test_ais_feed_destinations_must_be_public():
+    private = {"udp": [{"service": "aishub", "host": "127.0.0.1", "port": 1234}]}
+    with pytest.raises(feeds.FeedError, match="public destination"):
+        feeds.clean("ais", private)
+    with pytest.raises(feeds.FeedError, match="public destination"):
+        feeds.clean("ais", {"udp": [{"service": "aishub", "host": "10.0.0.5", "port": 1234}]})
+    assert feeds.clean("ais", {"udp": [{"service": "aishub", "host": "8.8.8.8", "port": 1234}]})["udp"][0]["host"] == "8.8.8.8"
+
+
+def test_source_view_reports_decoded_data_without_a_call(admin, ctx):
+    source = make_source(admin)
+    ctx.set_status(ctx.local_node_id, "SER1", {
+        "state": "listening", "last_heard_at": 1_700_000_000,
+        "heard": "P25p1 · WACN BB800 · SYS 280 · NAC 415 · RFSS 005 · Site 004 · TSBK",
+    })
+    row = source_row(admin, source)
+    assert row["last_heard_at"] == 1_700_000_000
+    assert row["heard"].startswith("P25p1 · WACN BB800")
+
+
+def test_source_view_hides_rtl_tcp_from_non_admins(admin, listener):
+    # rtl_tcp has no authentication, so its address is admin-only.
+    source = make_source(admin)
+    assert "rtl_tcp" not in source_row(listener, source)
+    assert "rtl_tcp" in source_row(admin, source)
 
 
 # --- assignment, locks, overrides ------------------------------------------
@@ -372,7 +401,7 @@ def test_invalid_schedule_refused(admin):
 
 
 # --- recordings ------------------------------------------------------------
-def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target_name="K1ABC"):
+def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target_name="K1ABC", unit_id=None):
     started = started or time.time()
     audio = tmp_path / f"{uuid.uuid4()}.mp3"
     audio.write_bytes(b"ID3fake-mp3-data")
@@ -380,9 +409,17 @@ def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target
         "id": str(uuid.uuid4()), "serial": "SER1", "source_id": source_id, "source_name": "Source 1",
         "target_id": target_id, "target_name": target_name, "recorder_name": "r", "frequency_hz": 444_444_000,
         "modulation": "nfm", "started_at": started, "ended_at": started + 3, "duration": 3.0,
+        **({"unit_id": unit_id} if unit_id is not None else {}),
     }
     assert ctx.store_call(meta, audio, "node")
     return meta["id"]
+
+
+def test_recordings_show_and_search_p25_unit_id(ctx, tmp_path, admin):
+    call = store(ctx, tmp_path, unit_id="456")
+    found = admin.get("/api/recordings", params={"search": "456"}).json()["items"]
+    assert [item["id"] for item in found] == [call]
+    assert found[0]["unit_id"] == "456"
 
 
 def test_recordings_survive_deleting_their_setup(ctx, tmp_path, admin):
@@ -454,14 +491,23 @@ def test_protected_recording_cannot_be_deleted(ctx, tmp_path, admin):
 
 
 # --- uploads ---------------------------------------------------------------
+
+def upload_system(admin, service, system_id, key="k", name=None):
+    """An administrator's ClearCut or RDIO system, as a target's upload needs."""
+    reply = admin.post("/api/admin/upload-systems", json={"service": service, "name": name or f"{service} {system_id}",
+                                                         "system_id": system_id, "api_key": key})
+    assert reply.status_code == 201, reply.text
+    return reply.json()["id"]
+
+
 async def run_uploads(ctx, handler):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         return await ctx.process_uploads(client)
 
 
 async def test_rdio_upload_format_and_retry(ctx, tmp_path, admin):
-    target = make_target(admin, rdio_enabled=True, rdio_system=11, rdio_talkgroup=54241)
-    admin.patch("/api/admin/settings", json={"rdio_server": "https://rdio.example.com/", "rdio_api_key": "k1"})
+    target = make_target(admin, rdio_enabled=True, rdio_system_ref=upload_system(admin, "rdio", 11, "k1"), rdio_talkgroup=54241)
+    admin.patch("/api/admin/settings", json={"rdio_server": "https://rdio.example.com/"})
     call = store(ctx, tmp_path, target_id=target)
     seen = []
 
@@ -483,6 +529,7 @@ async def test_rdio_upload_format_and_retry(ctx, tmp_path, admin):
     assert str(seen[0].url) == "https://rdio.example.com/api/call-upload"
     for field in ('name="key"', 'name="audio"', 'name="system"', 'name="talkgroup"', 'name="dateTime"', "54241"):
         assert field in body
+    assert re.search(r'name="system"\r\n\r\n11\r\n', body) and re.search(r'name="key"\r\n\r\nk1\r\n', body)
     with ctx.db() as session:
         assert session.query(UploadJob).filter_by(recording_id=call).one().status == "done"
 
@@ -493,6 +540,19 @@ def test_clearcut_form_matches_trunk_recorder_plugin():
     assert set(form) == {"freq", "error_count", "spike_count", "start_time", "stop_time", "call_length",
                          "talkgroup_num", "emergency", "api_key", "source_list"}
     assert form["talkgroup_num"] == "77" and form["start_time"] == "1000" and form["source_list"] == "[]"
+
+
+def test_uploads_carry_p25_unit_id():
+    recording = SimpleNamespace(frequency_hz=444_444_000, started_at=1000.4, ended_at=1003.4, duration=3.0,
+                                modulation="p25p1", unit_id="456")
+    target = SimpleNamespace(broadcastify_slot=3, rdio_talkgroup=54241, clearcut_id=77,
+                             broadcastify_system_ref=1, name="Dispatch")
+    meta = uploaders.broadcastify_metadata(recording, target)
+    assert uploaders.broadcastify_form(recording, target, meta, 1, "key")["src"] == "456"
+    assert uploaders.rdio_form(recording, target, 11, "key")["source"] == "456"
+    assert json.loads(uploaders.clearcut_form(recording, target, "key")["source_list"]) == [
+        {"pos": 0, "src": 456, "time": 1000}
+    ]
 
 
 def test_upload_error_does_not_leak_response_body():
@@ -511,20 +571,63 @@ def test_no_job_when_target_upload_disabled(ctx, tmp_path, admin):
 def spec(**overrides):
     return pipelines.sanitize_spec({
         "recorder_id": 1, "source_id": 1, "target_id": 1, "frequency_hz": 444_444_000,
-        "modulation": "nfm", "squelch": 50, **overrides,
+        "modulation": "nfm", "squelch": -41.1, **overrides,
     })
 
 
 def test_nfm_uses_tuner_agc_when_gain_unset(ctx):
     args = pipelines.rtl_fm_args(ctx.cfg, 2, spec())
     assert args[1:5] == ["-d", "2", "-f", "444444000"] and "-g" not in args
-    assert args[args.index("-l") + 1] == "50"
+    assert args[args.index("-l") + 1] == "50"  # -41.1 dB at rtl_fm's 16 kHz
 
 
-@pytest.mark.parametrize("modulation", ["nfm", "am", "wfm", "dmr", "p25p1"])
-def test_every_rtl_fm_mode_uses_the_targets_squelch(ctx, modulation):
-    args = pipelines.rtl_fm_args(ctx.cfg, 0, spec(modulation=modulation, squelch=137))
-    assert args[args.index("-l") + 1] == "137"
+# rtl_fm's scale depends on its rate: 16 kHz sums 63 samples, 170 kHz 6, 48 kHz 21.
+@pytest.mark.parametrize("modulation, level", [("nfm", "101"), ("fm", "68"), ("am", "101"), ("wfm", "10"), ("dmr", "34"), ("p25p1", "34")])
+def test_every_rtl_fm_mode_uses_the_targets_squelch_on_its_own_scale(ctx, modulation, level):
+    args = pipelines.rtl_fm_args(ctx.cfg, 0, spec(modulation=modulation, squelch=-35.0))
+    assert args[args.index("-l") + 1] == level
+
+
+def test_wideband_fm_reads_wider_and_still_gives_16_khz_audio(ctx):
+    args = pipelines.rtl_fm_args(ctx.cfg, 0, spec(modulation="fm"))
+    assert args[args.index("-M") + 1] == "fm" and args[args.index("-s") + 1] == "24000" and args[args.index("-r") + 1] == "16000"
+    narrow = pipelines.rtl_fm_args(ctx.cfg, 0, spec(modulation="nfm"))
+    assert narrow[narrow.index("-s") + 1] == "16000" and "-r" not in narrow  # narrowband unchanged
+    # Measuring reads at the rate it records at, so the noise and the squelch are on one scale.
+    assert pipelines.measure_rate("fm") == 24000
+    measured = pipelines.measure_args(ctx.cfg, 0, 146_940_000, "fm", None)
+    assert measured[measured.index("-s") + 1] == "24000"
+    assert capabilities.use_for("audio", "fm") == {"voice"}
+
+
+def test_squelch_off_and_extremes(ctx):
+    def level(**overrides):
+        args = pipelines.rtl_fm_args(ctx.cfg, 0, spec(**overrides))
+        return args[args.index("-l") + 1]
+    assert level(squelch=None) == "0"  # off: records everything
+    assert level(squelch=-130.0) == "1"  # never rounds down to 0, which would turn it off
+    assert level(squelch=0.0) == "5702"  # a full-scale signal
+
+
+# rtl_fm's levels are whole numbers, so quiet ones are coarse: within half a step from -45 dB up.
+@pytest.mark.parametrize("db", [-45.0, -41.1, -39.0, -20.0, -3.3])
+def test_squelch_db_and_rtl_fm_levels_agree_both_ways(db):
+    for rate in (16000, 48000):
+        assert pipelines.level_to_db(pipelines.db_to_level(db, rate), rate) == pytest.approx(db, abs=0.5)
+
+
+def test_the_quietest_squelch_rtl_fm_can_take_depends_on_its_rate():
+    # Its smallest level is 1: anything quieter acts the same, which is far below any stick's noise.
+    assert pipelines.level_to_db(1, 16000) == -75.1 and pipelines.level_to_db(1, 48000) == -65.6
+    assert pipelines.db_to_level(-100.0, 48000) == 1
+
+
+def test_rtl_fm_levels_match_the_tuners_db():
+    """A steady carrier at amplitude a (bytes 127 +- 128a) is 20 log10(a) dB in the tuner. rtl_fm sums 63
+    samples of 128a into 8064a, and its RMS over I and Q is 8064a / sqrt(2)."""
+    a = 0.05
+    tuner_db = 20 * math.log10(a)
+    assert pipelines.level_to_db(8064 * a / math.sqrt(2), 16000) == pytest.approx(tuner_db, abs=0.1)
 
 
 def test_measure_reads_at_the_targets_rate_and_gain(ctx):
@@ -545,7 +648,12 @@ def test_signal_levels_skip_settling_and_match_rms():
 
 def test_suggested_squelch_ignores_a_brief_transmission():
     pcm = iq(0, 1) + iq(64, 9) + iq(3000, 1)
-    assert pipelines.suggest_squelch(pipelines.signal_levels(pcm, 16000)) == 128
+    assert pipelines.suggest_squelch(pipelines.signal_levels(pcm, 16000), 16000) == -33.0  # noise -39 dB, plus 6
+
+
+def test_measure_summary_is_in_db():
+    summary = pipelines.measure_summary([64.0] * 20, 16000)
+    assert summary == {"low": -39.0, "typical": -39.0, "high": -39.0, "suggested": -33.0, "moved": False}
 
 
 def test_signal_levels_ignore_a_partial_sample_and_too_little_audio():
@@ -559,7 +667,7 @@ def test_manual_gain_and_ppm_passed(ctx):
 
 @pytest.mark.parametrize("bad", [
     {"modulation": "nfm; rm -rf /"}, {"frequency_hz": 1}, {"frequency_hz": "abc"},
-    {"squelch": -1}, {"gain_db": 999}, {"ppm": 99999}, {"kind": "shell"},
+    {"squelch": 0.5}, {"squelch": -131}, {"squelch": "loud"}, {"gain_db": 999}, {"ppm": 99999}, {"kind": "shell"},
 ])
 def test_sanitize_rejects_bad_values(bad):
     with pytest.raises(pipelines.SpecError):
@@ -612,12 +720,10 @@ def test_tracks_merge_across_receivers_and_expire(ctx):
 
 
 # --- ClearCut transcripts --------------------------------------------------
-CC_TARGET = dict(clearcut_enabled=True, clearcut_system="us-ny-test", clearcut_id=1077)
-
-
 def uploaded_call(ctx, tmp_path, admin, started=None):
-    admin.patch("/api/admin/settings", json={"clearcut_server": "https://cc.example.com", "clearcut_api_key": "k"})
-    target = next((t["id"] for t in admin.get("/api/targets").json() if t["name"] == "CC"), None) or make_target(admin, "CC", **CC_TARGET)
+    admin.patch("/api/admin/settings", json={"clearcut_server": "https://cc.example.com"})
+    target = next((t["id"] for t in admin.get("/api/targets").json() if t["name"] == "CC"), None) or make_target(
+        admin, "CC", clearcut_enabled=True, clearcut_system_ref=upload_system(admin, "clearcut", "us-ny-test"), clearcut_id=1077)
     call = store(ctx, tmp_path, target_id=target, started=started)
     with ctx.db() as session:
         session.query(UploadJob).filter_by(recording_id=call).one().status = "done"
@@ -775,9 +881,12 @@ def test_transcribe_requests_rate_limited(ctx, tmp_path, admin):
 
 def test_clearcut_target_needs_system_and_talkgroup(admin):
     body = {"name": "x", "frequency_hz": 444_000_000, "clearcut_enabled": True}
+    system = upload_system(admin, "clearcut", "a")
     assert admin.post("/api/targets", json={**body, "clearcut_id": 5}).status_code == 422
-    assert admin.post("/api/targets", json={**body, "clearcut_system": "a", "clearcut_id": 5}).status_code == 201
-    assert admin.post("/api/targets", json={**body, "clearcut_system": "../x", "clearcut_id": 5}).status_code == 422
+    assert admin.post("/api/targets", json={**body, "clearcut_system_ref": system}).status_code == 422
+    assert admin.post("/api/targets", json={**body, "clearcut_system_ref": system, "clearcut_id": 5}).status_code == 201
+    assert admin.post("/api/targets", json={**body, "clearcut_system_ref": system + 99, "clearcut_id": 5}).status_code == 422
+    assert admin.post("/api/admin/upload-systems", json={"service": "clearcut", "name": "x", "system_id": "../x", "api_key": "k"}).status_code == 422
 
 
 def test_upgrade_adds_new_columns_to_an_old_database(tmp_path):
@@ -799,7 +908,7 @@ def test_upgrade_adds_new_columns_to_an_old_database(tmp_path):
 def local_setup(admin, ctx, serial="SER1", target_mhz=441.0, **target):
     source = admin.post("/api/sources", json={"serial": serial, "name": f"Stick {serial}", "gain_db": 10.0}).json()["id"]
     target_id = admin.post("/api/targets", json={
-        "name": f"T{target_mhz}", "frequency_hz": int(target_mhz * 1e6), "modulation": "nfm", "squelch": 50, **target,
+        "name": f"T{target_mhz}", "frequency_hz": int(target_mhz * 1e6), "modulation": "nfm", "squelch": -41.1, **target,
     }).json()["id"]
     return source, target_id
 
@@ -813,20 +922,20 @@ def test_profile_sets_squelch_and_gain_for_that_stick_and_target_only(admin, ctx
     two = admin.post("/api/sources", json={"serial": "SER2", "name": "Other", "gain_db": 20.0}).json()["id"]
     for source in (one, two):
         admin.post(f"/api/sources/{source}/assign", json={"target_id": target})
-    saved = admin.put(f"/api/sources/{one}/profiles/{target}", json={"squelch": 98, "gain_db": 19.2, "noise_level": 62})
+    saved = admin.put(f"/api/sources/{one}/profiles/{target}", json={"squelch": -35.3, "gain_db": 19.2, "noise_level": -39.2})
     assert saved.status_code == 200 and saved.json()["measured_at"]
     first, second = running_spec(ctx, "SER1"), running_spec(ctx, "SER2")
-    assert (first["squelch"], first["gain_db"]) == (98, 19.2)
-    assert (second["squelch"], second["gain_db"]) == (50, 20.0)
+    assert (first["squelch"], first["gain_db"]) == (-35.3, 19.2)
+    assert (second["squelch"], second["gain_db"]) == (-41.1, 20.0)
     view = next(s for s in admin.get("/api/sources").json() if s["id"] == one)
-    assert view["active_target"]["from_profile"] and view["active_target"]["squelch"] == 98
-    assert view["profiles"][0]["squelch"] == 98
+    assert view["active_target"]["from_profile"] and view["active_target"]["squelch"] == -35.3
+    assert view["profiles"][0]["squelch"] == -35.3
 
 
 def test_profile_with_empty_gain_means_agc_not_the_source_gain(admin, ctx):
     source, target = local_setup(admin, ctx)
     admin.post(f"/api/sources/{source}/assign", json={"target_id": target})
-    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 101, "gain_db": None})
+    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -34.9, "gain_db": None})
     assert running_spec(ctx, "SER1")["gain_db"] is None
 
 
@@ -834,20 +943,20 @@ def test_saving_again_replaces_and_removing_restores_defaults(admin, ctx):
     source, target = local_setup(admin, ctx)
     admin.post(f"/api/sources/{source}/assign", json={"target_id": target})
     path = f"/api/sources/{source}/profiles/{target}"
-    admin.put(path, json={"squelch": 98})
-    admin.put(path, json={"squelch": 120, "gain_db": 7.1})
+    admin.put(path, json={"squelch": -35.3})
+    admin.put(path, json={"squelch": -33.5, "gain_db": 7.1})
     view = next(s for s in admin.get("/api/sources").json() if s["id"] == source)
-    assert len(view["profiles"]) == 1 and view["profiles"][0]["squelch"] == 120
+    assert len(view["profiles"]) == 1 and view["profiles"][0]["squelch"] == -33.5
     assert view["profiles"][0]["measured_at"] is None  # typed in, not measured
     assert admin.delete(path).status_code == 200
-    assert (running_spec(ctx, "SER1")["squelch"], running_spec(ctx, "SER1")["gain_db"]) == (50, 10.0)
+    assert (running_spec(ctx, "SER1")["squelch"], running_spec(ctx, "SER1")["gain_db"]) == (-41.1, 10.0)
     assert admin.delete(path).status_code == 404
 
 
 def test_retuning_a_target_removes_profiles_but_renaming_keeps_them(admin, ctx):
     source, target = local_setup(admin, ctx)
-    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 98})
-    body = {"frequency_hz": 441_000_000, "modulation": "nfm", "squelch": 50}
+    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -35.3})
+    body = {"frequency_hz": 441_000_000, "modulation": "nfm", "squelch": -41.1}
     reply = admin.put(f"/api/targets/{target}", json={"name": "Renamed", **body}).json()
     assert reply["profiles_cleared"] == 0
     reply = admin.put(f"/api/targets/{target}", json={"name": "Renamed", **{**body, "frequency_hz": 444_850_000}}).json()
@@ -857,28 +966,28 @@ def test_retuning_a_target_removes_profiles_but_renaming_keeps_them(admin, ctx):
 
 def test_deleting_a_source_or_target_removes_its_profiles(admin, ctx):
     source, target = local_setup(admin, ctx)
-    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 98})
+    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -35.3})
     admin.delete(f"/api/targets/{target}")
     with ctx.db() as session:
         assert session.scalar(select(SdrProfile)) is None
     target = admin.post("/api/targets", json={"name": "T", "frequency_hz": 441_000_000, "modulation": "nfm"}).json()["id"]
-    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 98})
+    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -35.3})
     admin.delete(f"/api/sources/{source}")
     with ctx.db() as session:
         assert session.scalar(select(SdrProfile)) is None
 
 
-@pytest.mark.parametrize("squelch", [-1, 100001])
+@pytest.mark.parametrize("squelch", [1, -131, 50])
 def test_profile_values_are_validated(admin, ctx, squelch):
     source, target = local_setup(admin, ctx)
     assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": squelch}).status_code == 422
-    assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 1, "gain_db": 99}).status_code == 422
+    assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -40, "gain_db": 99}).status_code == 422
 
 
 def test_only_audio_targets_have_profiles(admin, ctx):
     source, _ = local_setup(admin, ctx)
     adsb = admin.post("/api/targets", json={"name": "A", "kind": "adsb", "frequency_hz": 1_090_000_000, "modulation": "adsb"}).json()["id"]
-    assert admin.put(f"/api/sources/{source}/profiles/{adsb}", json={"squelch": 9}).status_code == 422
+    assert admin.put(f"/api/sources/{source}/profiles/{adsb}", json={"squelch": -56.0}).status_code == 422
     assert admin.post(f"/api/sources/{source}/measure", json={"target_id": adsb}).status_code == 422
 
 
@@ -890,7 +999,7 @@ def fake_supervisor(ctx, result=None, error=None):
             calls.append((serial, request))
             if error:
                 raise MeasureError(error)
-            return result or {"low": 61, "typical": 62, "high": 70, "suggested": 98, "moved": False}
+            return result or {"low": -39.4, "typical": -39.2, "high": -38.0, "suggested": -33.0, "moved": False}
 
     ctx.supervisor = Fake()
     return calls
@@ -901,7 +1010,7 @@ def test_measure_uses_the_targets_frequency_and_sources_ppm(admin, ctx):
     target = admin.post("/api/targets", json={"name": "T", "frequency_hz": 444_850_000, "modulation": "wfm"}).json()["id"]
     calls = fake_supervisor(ctx)
     reply = admin.post(f"/api/sources/{source}/measure", json={"target_id": target, "gain_db": 19.2})
-    assert reply.status_code == 200 and reply.json()["suggested"] == 98 and reply.json()["gain_db"] == 19.2
+    assert reply.status_code == 200 and reply.json()["suggested"] == -33.0 and reply.json()["gain_db"] == 19.2
     assert calls == [("SER1", {"frequency_hz": 444_850_000, "modulation": "wfm", "gain_db": 19.2, "ppm": 4})]
     assert any(e["action"] == "source.measured" for e in admin.get("/api/admin/audit").json())
 
@@ -926,28 +1035,28 @@ def test_listeners_cannot_measure_or_save_profiles(admin, ctx, app):
     add_user(ctx, "listener@example.com")
     client = client_for(app, "listener@example.com")
     assert client.post(f"/api/sources/{source}/measure", json={"target_id": target}).status_code == 403
-    assert client.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 1}).status_code == 403
+    assert client.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -75.1}).status_code == 403
     assert client.delete(f"/api/sources/{source}/profiles/{target}").status_code == 403
     anonymous = client_for(app)
     assert anonymous.post(f"/api/sources/{source}/measure", json={"target_id": target}).status_code == 401
-    assert anonymous.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 1}).status_code == 401
+    assert anonymous.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -75.1}).status_code == 401
     assert calls == []
 
 
 def test_a_lock_covers_measuring_and_profiles_for_everyone_but_admins(admin, ctx, app):
     source, target = local_setup(admin, ctx)
     admin.post(f"/api/sources/{source}/assign", json={"target_id": target})
-    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 98})
+    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -35.3})
     lock(admin, source)
     calls = fake_supervisor(ctx)
     add_user(ctx, "op@example.com", role="operator")
     operator = client_for(app, "op@example.com")
     assert operator.post(f"/api/sources/{source}/measure", json={"target_id": target}).status_code == 403
-    assert operator.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 1}).status_code == 403
+    assert operator.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -75.1}).status_code == 403
     assert operator.delete(f"/api/sources/{source}/profiles/{target}").status_code == 403
-    assert calls == [] and running_spec(ctx, "SER1")["squelch"] == 98
+    assert calls == [] and running_spec(ctx, "SER1")["squelch"] == -35.3
     assert admin.post(f"/api/sources/{source}/measure", json={"target_id": target}).status_code == 200
-    assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 110}).status_code == 200
+    assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -34.2}).status_code == 200
 
 
 def test_operator_can_measure_and_save_on_an_unlocked_source(admin, ctx, app):
@@ -956,7 +1065,7 @@ def test_operator_can_measure_and_save_on_an_unlocked_source(admin, ctx, app):
     add_user(ctx, "op@example.com", role="operator")
     operator = client_for(app, "op@example.com")
     assert operator.post(f"/api/sources/{source}/measure", json={"target_id": target}).status_code == 200
-    assert operator.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 98}).status_code == 200
+    assert operator.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -35.3}).status_code == 200
 
 
 @pytest.mark.parametrize("bad", [
@@ -977,7 +1086,7 @@ def pending_future(ctx, node_id=7, op="measure"):
     return loop, future
 
 
-GOOD_RESULT = {"low": 61, "typical": 62, "high": 70, "suggested": 98, "moved": False}
+GOOD_RESULT = {"low": -39.4, "typical": -39.2, "high": -38.0, "suggested": -33.0, "moved": False}
 
 
 def test_a_node_cannot_answer_another_nodes_measurement(ctx):
@@ -986,7 +1095,7 @@ def test_a_node_cannot_answer_another_nodes_measurement(ctx):
     ctx.finish_measure(7, {"id": "other", "ok": True, "result": GOOD_RESULT})
     assert not future.done()
     ctx.finish_measure(7, {"id": "abc", "ok": True, "result": GOOD_RESULT})
-    assert future.result()["suggested"] == 98
+    assert future.result()["suggested"] == -33.0
     loop.close()
 
 
@@ -1066,8 +1175,8 @@ def test_gain_must_be_a_step_once_steps_are_known(admin):
     source = make_source(admin, gain_steps=steps, gain_db=17.9)
     assert admin.post("/api/sources", json={"serial": "SER2", "name": "T", "gain_steps": steps}).status_code == 201  # AGC is fine
     target = make_target(admin)
-    assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 80, "gain_db": 10}).status_code == 422
-    saved = admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 80, "gain_db": 7.1})
+    assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -37.0, "gain_db": 10}).status_code == 422
+    saved = admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -37.0, "gain_db": 7.1})
     assert saved.status_code == 200 and saved.json()["warning"] is None
     assert admin.post(f"/api/sources/{source}/assign", json={"target_id": target}).json()["warning"] is None
 
@@ -1075,12 +1184,12 @@ def test_gain_must_be_a_step_once_steps_are_known(admin):
 def test_a_gain_saved_before_detection_can_stay(admin):
     source = make_source(admin, gain_db=40.2)  # no steps known yet
     target = make_target(admin)
-    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 80, "gain_db": 33}).raise_for_status()
+    admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -37.0, "gain_db": 33}).raise_for_status()
     body = {"serial": "SER1", "name": "S", "gain_steps": [7.1, 17.9, 19.2]}
     kept = admin.put(f"/api/sources/{source}", json={**body, "gain_db": 40.2})
     assert kept.status_code == 200 and "will use 19.2 dB" in kept.json()["warning"]  # detected later: still saves
     assert admin.put(f"/api/sources/{source}", json={**body, "gain_db": 30}).status_code == 422  # but not a new off-step value
-    assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": 90, "gain_db": 33}).status_code == 200
+    assert admin.put(f"/api/sources/{source}/profiles/{target}", json={"squelch": -36.1, "gain_db": 33}).status_code == 200
     assert "so it will get 19.2 dB" in admin.post(f"/api/sources/{source}/assign", json={"target_id": target}).json()["warning"]
 
 
@@ -1118,7 +1227,7 @@ SIGNED = "https://uploads.example.com/call/abc?signature=xyz"
 
 
 def bcfy_target(admin, slot=3, **overrides):
-    system = admin.post("/api/admin/broadcastify", json={"name": "Home", "system_id": 4242, "api_key": BCFY_KEY})
+    system = admin.post("/api/admin/upload-systems", json={"name": "Home", "system_id": 4242, "api_key": BCFY_KEY})
     assert system.status_code == 201
     target = admin.post("/api/targets", json={
         "name": "Fire Dispatch", "frequency_hz": 154_430_000, "modulation": "nfm",
@@ -1237,7 +1346,7 @@ async def test_broadcastify_never_stores_the_key_or_signed_address(admin, ctx, t
 
 async def test_broadcastify_only_uses_the_targets_system_and_slot(admin, ctx, tmp_path):
     bcfy_target(admin, slot=3)
-    second = admin.post("/api/admin/broadcastify", json={"name": "Field", "system_id": 77, "api_key": "other-key"}).json()["id"]
+    second = admin.post("/api/admin/upload-systems", json={"name": "Field", "system_id": 77, "api_key": "other-key"}).json()["id"]
     target = admin.post("/api/targets", json={
         "name": "Other", "frequency_hz": 441_000_000, "modulation": "nfm",
         "broadcastify_enabled": True, "broadcastify_system_ref": second, "broadcastify_slot": 9,
@@ -1259,14 +1368,14 @@ def test_target_without_broadcastify_queues_no_job(admin, ctx, tmp_path):
     {"broadcastify_system_ref": None}, {"broadcastify_slot": None}, {"broadcastify_system_ref": 99}, {"broadcastify_slot": 0},
 ])
 def test_broadcastify_target_settings_are_validated(admin, bad):
-    system = admin.post("/api/admin/broadcastify", json={"name": "H", "system_id": 1, "api_key": "k"}).json()["id"]
+    system = admin.post("/api/admin/upload-systems", json={"name": "H", "system_id": 1, "api_key": "k"}).json()["id"]
     body = {"name": "T", "frequency_hz": 441_000_000, "modulation": "nfm", "broadcastify_enabled": True,
             "broadcastify_system_ref": system, "broadcastify_slot": 1}
     assert admin.post("/api/targets", json={**body, **bad}).status_code == 422
 
 
 def test_adsb_target_cannot_upload_to_broadcastify(admin):
-    system = admin.post("/api/admin/broadcastify", json={"name": "H", "system_id": 1, "api_key": "k"}).json()["id"]
+    system = admin.post("/api/admin/upload-systems", json={"name": "H", "system_id": 1, "api_key": "k"}).json()["id"]
     assert admin.post("/api/targets", json={
         "name": "A", "kind": "adsb", "frequency_hz": 1_090_000_000, "modulation": "adsb",
         "broadcastify_enabled": True, "broadcastify_system_ref": system, "broadcastify_slot": 1,
@@ -1276,12 +1385,12 @@ def test_adsb_target_cannot_upload_to_broadcastify(admin):
 def test_broadcastify_keys_are_sealed_and_never_returned(admin, ctx, app):
     system, _ = bcfy_target(admin)
     with ctx.db() as session:
-        assert BCFY_KEY not in session.get(BroadcastifySystem, system).api_key_sealed
+        assert BCFY_KEY not in session.get(UploadSystem, system).api_key_sealed
     add_user(ctx, "op@example.com", role="operator")
     operator = client_for(app, "op@example.com")
-    for reply in (admin.get("/api/admin/broadcastify"), operator.get("/api/broadcastify-systems"), admin.get("/api/targets"), admin.get("/api/admin/audit")):
+    for reply in (admin.get("/api/admin/upload-systems"), operator.get("/api/upload-systems"), admin.get("/api/targets"), admin.get("/api/admin/audit")):
         assert reply.status_code == 200 and BCFY_KEY not in reply.text
-    assert operator.get("/api/broadcastify-systems").json()[0]["system_id"] == 4242
+    assert operator.get("/api/upload-systems").json()[0]["system_id"] == 4242
 
 
 def test_only_admins_manage_broadcastify_systems(admin, ctx, app):
@@ -1290,30 +1399,30 @@ def test_only_admins_manage_broadcastify_systems(admin, ctx, app):
     add_user(ctx, "l@example.com")
     operator, listener = client_for(app, "op@example.com"), client_for(app, "l@example.com")
     for client in (operator, listener):
-        assert client.get("/api/admin/broadcastify").status_code == 403
-        assert client.post("/api/admin/broadcastify", json={"name": "x", "system_id": 1, "api_key": "k"}).status_code == 403
-        assert client.delete(f"/api/admin/broadcastify/{system}").status_code == 403
-        assert client.post(f"/api/admin/broadcastify/{system}/test").status_code == 403
-    assert listener.get("/api/broadcastify-systems").status_code == 403
-    assert client_for(app).get("/api/broadcastify-systems").status_code == 401
+        assert client.get("/api/admin/upload-systems").status_code == 403
+        assert client.post("/api/admin/upload-systems", json={"name": "x", "system_id": 1, "api_key": "k"}).status_code == 403
+        assert client.delete(f"/api/admin/upload-systems/{system}").status_code == 403
+        assert client.post(f"/api/admin/upload-systems/{system}/test").status_code == 403
+    assert listener.get("/api/upload-systems").status_code == 403
+    assert client_for(app).get("/api/upload-systems").status_code == 401
 
 
 def test_editing_a_system_keeps_its_key_unless_replaced(admin, ctx):
     system, _ = bcfy_target(admin)
-    assert admin.put(f"/api/admin/broadcastify/{system}", json={"name": "New", "system_id": 5}).status_code == 200
+    assert admin.put(f"/api/admin/upload-systems/{system}", json={"name": "New", "system_id": 5}).status_code == 200
     with ctx.db() as session:
-        assert ctx.secrets.open(session.get(BroadcastifySystem, system).api_key_sealed) == BCFY_KEY
-    admin.put(f"/api/admin/broadcastify/{system}", json={"name": "New", "system_id": 5, "api_key": "replaced"})
+        assert ctx.secrets.open(session.get(UploadSystem, system).api_key_sealed) == BCFY_KEY
+    admin.put(f"/api/admin/upload-systems/{system}", json={"name": "New", "system_id": 5, "api_key": "replaced"})
     with ctx.db() as session:
-        assert ctx.secrets.open(session.get(BroadcastifySystem, system).api_key_sealed) == "replaced"
-    assert admin.post("/api/admin/broadcastify", json={"name": "No key", "system_id": 1}).status_code == 422
+        assert ctx.secrets.open(session.get(UploadSystem, system).api_key_sealed) == "replaced"
+    assert admin.post("/api/admin/upload-systems", json={"name": "No key", "system_id": 1}).status_code == 422
 
 
 def test_a_system_in_use_cannot_be_deleted(admin):
     system, target = bcfy_target(admin)
-    assert admin.delete(f"/api/admin/broadcastify/{system}").status_code == 409
+    assert admin.delete(f"/api/admin/upload-systems/{system}").status_code == 409
     admin.delete(f"/api/targets/{target}")
-    assert admin.delete(f"/api/admin/broadcastify/{system}").status_code == 200
+    assert admin.delete(f"/api/admin/upload-systems/{system}").status_code == 200
 
 
 def test_credential_check_sends_no_call_and_hides_the_key(admin, ctx):
@@ -1326,7 +1435,7 @@ def test_credential_check_sends_no_call_and_hides_the_key(admin, ctx):
         return httpx.Response(200, text=f"100 bad key {BCFY_KEY} {SIGNED}")
 
     ctx.http_transport = httpx.MockTransport(handler)
-    reply = admin.post(f"/api/admin/broadcastify/{system}/test")
+    reply = admin.post(f"/api/admin/upload-systems/{system}/test")
     assert reply.status_code == 200 and "100 bad key" in reply.json()["reply"]
     assert BCFY_KEY not in reply.text and "signature" not in reply.text
     fields = form_fields(seen[0])
@@ -1347,7 +1456,7 @@ def test_a_database_from_before_broadcastify_upgrades_and_keeps_its_targets(tmp_
     with make_session_factory(db)() as session:
         target = session.scalar(select(Target))
         assert target.name == "Old" and not target.broadcastify_enabled and target.broadcastify_slot is None
-        session.add(BroadcastifySystem(name="n", system_id=1, api_key_sealed="x"))
+        session.add(UploadSystem(name="n", system_id=1, api_key_sealed="x"))
         session.commit()
 
 
@@ -1419,7 +1528,7 @@ def test_a_slot_can_only_belong_to_one_target(admin):
     reply = admin.post("/api/targets", json=second_slot_body(system))
     assert reply.status_code == 409 and "Fire Dispatch" in reply.json()["detail"]
     assert admin.post("/api/targets", json=second_slot_body(system, slot=4)).status_code == 201
-    other = admin.post("/api/admin/broadcastify", json={"name": "B", "system_id": 2, "api_key": "k"}).json()["id"]
+    other = admin.post("/api/admin/upload-systems", json={"name": "B", "system_id": 2, "api_key": "k"}).json()["id"]
     assert admin.post("/api/targets", json=second_slot_body(other, slot=3)).status_code == 201
 
 
@@ -1503,7 +1612,8 @@ def test_a_different_channel_at_the_same_time_is_not_a_duplicate(admin, ctx, tmp
 
 def test_a_skipped_clearcut_copy_is_not_matched_for_a_transcript(admin, ctx, tmp_path):
     target = admin.post("/api/targets", json={
-        "name": "T", "frequency_hz": 154_430_000, "modulation": "nfm", "clearcut_enabled": True, "clearcut_system": "s", "clearcut_id": 5,
+        "name": "T", "frequency_hz": 154_430_000, "modulation": "nfm", "clearcut_enabled": True,
+        "clearcut_system_ref": upload_system(admin, "clearcut", "s"), "clearcut_id": 5,
     }).json()["id"]
     overlap_call(ctx, target, tmp_path, "SER1", 1_800_000_000.0)
     second = overlap_call(ctx, target, tmp_path, "SER2", 1_800_000_000.0)
@@ -1572,6 +1682,61 @@ def test_volume_from_the_network_is_validated(bad):
 def test_a_slave_without_volume_in_its_saved_assignment_still_loads():
     assert spec()["volume_db"] == 0
     assert spec(volume_db=None)["volume_db"] == 0
+
+
+def test_a_database_from_before_db_squelch_converts_once(tmp_path):
+    db = tmp_path / "old.db"
+    make_session_factory(db)
+    with make_session_factory(db)() as session:
+        node = Node(name="n", is_local=True, status="active")
+        session.add(node)
+        session.flush()
+        session.add(Source(node_id=node.id, serial="S", name="S"))
+        session.commit()
+    connection = sqlite3.connect(db)
+    insert = "INSERT INTO targets (name, kind, frequency_hz, modulation, squelch, clearcut_enabled, rdio_enabled) VALUES (?, ?, ?, ?, ?, 0, 0)"
+    connection.execute(insert, ("Voice", "audio", 441_000_000, "nfm", 50))
+    connection.execute(insert, ("Broadcast", "audio", 98_100_000, "wfm", 60))
+    connection.execute(insert, ("Always on", "audio", 441_000_000, "nfm", 0))
+    connection.execute(insert, ("Planes", "adsb", 1_090_000_000, "adsb", 50))
+    connection.execute("INSERT INTO sdr_profiles (source_id, target_id, squelch, noise_level, updated_by) VALUES (1, 1, 98, 64, '')")
+    for column in ("squelch_db",):
+        connection.execute(f"ALTER TABLE targets DROP COLUMN {column}")
+    for column in ("squelch_db", "noise_db"):
+        connection.execute(f"ALTER TABLE sdr_profiles DROP COLUMN {column}")
+    connection.commit()
+    connection.close()
+    for _ in range(2):  # a second start changes nothing
+        with make_session_factory(db)() as session:
+            targets = {t.name: t for t in session.scalars(select(Target))}
+            assert targets["Voice"].squelch_db == -41.1 and targets["Broadcast"].squelch_db == -19.1
+            assert targets["Always on"].squelch_db is None and targets["Planes"].squelch_db is None
+            assert {t.squelch for t in targets.values()} == {0}
+            profile = session.scalar(select(SdrProfile))
+            assert (profile.squelch_db, profile.noise_db, profile.squelch, profile.noise_level) == (-35.3, -39.0, 0, None)
+
+
+def test_targets_take_squelch_in_db_or_off(admin, ctx):
+    made = admin.post("/api/targets", json={"name": "T", "frequency_hz": 441_000_000}).json()
+    assert made["squelch"] == -40.0 and "squelch_db" not in made  # the default
+    off = admin.post("/api/targets", json={"name": "O", "frequency_hz": 441_000_000, "squelch": None}).json()
+    assert off["squelch"] is None
+    for bad in (50, -131, "x"):
+        assert admin.post("/api/targets", json={"name": "B", "frequency_hz": 441_000_000, "squelch": bad}).status_code == 422
+    with ctx.db() as session:
+        assert {t.squelch for t in session.scalars(select(Target))} == {0}  # nothing for the upgrade to convert
+
+
+def test_target_unit_id_toggles(admin):
+    target = make_target(admin, "Dispatch", decode_mdc=True, decode_ge_star=True, ge_star_format="E")
+    view = next(row for row in admin.get("/api/targets").json() if row["id"] == target)
+    assert (view["decode_mdc"], view["decode_ge_star"], view["ge_star_format"]) == (True, True, "E")
+    ships = make_target(admin, "Ships", hz=162_000_000, kind="ais", modulation="ais",
+                        decode_mdc=True, decode_ge_star=True, ge_star_format="C")
+    ship_view = next(row for row in admin.get("/api/targets").json() if row["id"] == ships)
+    assert (ship_view["decode_mdc"], ship_view["decode_ge_star"], ship_view["ge_star_format"]) == (False, False, "B")
+    assert admin.post("/api/targets", json={"name": "Bad", "frequency_hz": 444_000_000,
+                                            "ge_star_format": "Z"}).status_code == 422
 
 
 def test_a_database_from_before_volume_upgrades(tmp_path):
@@ -1704,28 +1869,36 @@ async def test_broadcastify_retries_inside_its_time_window(admin, ctx, tmp_path)
 
 async def test_a_call_too_late_for_broadcastify_isnt_sent(admin, ctx, tmp_path):
     _, target = bcfy_target(admin)
-    call = bcfy_recording(ctx, target, tmp_path, started=time.time() - 75, duration=5)
+    call = bcfy_recording(ctx, target, tmp_path, started=time.time() - 20, duration=2)
     seen = []
     await run_bcfy(ctx, seen)
     job = bcfy_job(ctx, call)
     assert seen == [] and job.status == "failed" and "Too late for Broadcastify" in job.last_error
 
 
+async def test_a_long_call_that_just_ended_is_still_sent_to_broadcastify(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    call = bcfy_recording(ctx, target, tmp_path, started=time.time() - 20, duration=10)
+    seen = []
+    await run_bcfy(ctx, seen)
+    assert seen and bcfy_job(ctx, call).status == "done"
+
+
 async def test_broadcastify_sends_the_newest_call_first(admin, ctx, tmp_path):
     _, target = bcfy_target(admin)
     now = time.time()
-    older = bcfy_recording(ctx, target, tmp_path, started=now - 30, duration=2)
-    newer = bcfy_recording(ctx, target, tmp_path, started=now - 10, duration=2)
+    older = bcfy_recording(ctx, target, tmp_path, started=now - 10, duration=2)
+    newer = bcfy_recording(ctx, target, tmp_path, started=now - 4, duration=2)
     seen = []
     await run_bcfy(ctx, seen)
     stamps = [form_fields(r)["ts"]["body"] for r in seen if r.method == "POST"]
-    assert stamps == [str(int(now - 10)), str(int(now - 30))]
+    assert stamps == [str(int(now - 4)), str(int(now - 10))]
     assert bcfy_job(ctx, older).status == bcfy_job(ctx, newer).status == "done"
 
 
 async def test_the_broadcastify_lane_leaves_other_destinations_alone(admin, ctx, tmp_path):
-    admin.patch("/api/admin/settings", json={"clearcut_server": "https://cc.example.com", "clearcut_api_key": "k"})
-    _, target = bcfy_target(admin, clearcut_enabled=True, clearcut_system="sys", clearcut_id=5)
+    admin.patch("/api/admin/settings", json={"clearcut_server": "https://cc.example.com"})
+    _, target = bcfy_target(admin, clearcut_enabled=True, clearcut_system_ref=upload_system(admin, "clearcut", "sys"), clearcut_id=5)
     call = bcfy_recording(ctx, target, tmp_path, started=time.time() - 5, duration=2)
     seen = []
     async with httpx.AsyncClient(transport=bcfy_transport(seen)) as client:
@@ -1737,10 +1910,25 @@ async def test_the_broadcastify_lane_leaves_other_destinations_alone(admin, ctx,
     assert bcfy_job(ctx, call).status == "done"
 
 
+async def test_uploads_do_not_hold_a_database_connection_while_waiting(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    bcfy_recording(ctx, target, tmp_path)
+    checked = []
+
+    async def handler(request):
+        await request.aread()
+        checked.append(ctx.db.kw["bind"].pool.checkedout())
+        return httpx.Response(200, text=f"0 {SIGNED}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await ctx.process_uploads(client, ("broadcastify",))
+    assert checked and set(checked) == {0}
+
+
 async def test_a_hung_clearcut_no_longer_makes_broadcastify_late(admin, ctx, tmp_path):
     """What happened in production: ClearCut timed out on every call, and Broadcastify, queued behind it, refused them all as late."""
-    admin.patch("/api/admin/settings", json={"clearcut_server": "https://cc.example.com", "clearcut_api_key": "k"})
-    _, target = bcfy_target(admin, clearcut_enabled=True, clearcut_system="sys", clearcut_id=5)
+    admin.patch("/api/admin/settings", json={"clearcut_server": "https://cc.example.com"})
+    _, target = bcfy_target(admin, clearcut_enabled=True, clearcut_system_ref=upload_system(admin, "clearcut", "sys"), clearcut_id=5)
     call = bcfy_recording(ctx, target, tmp_path, started=time.time() - 3, duration=2)
 
     async def handler(request):
@@ -1782,14 +1970,138 @@ async def test_each_destination_has_its_own_lane(ctx, monkeypatch):
 
 async def test_other_uploads_still_back_off_slowly(admin, ctx, tmp_path):
     target = admin.post("/api/targets", json={"name": "T", "frequency_hz": 441_000_000, "modulation": "nfm",
-                                              "rdio_enabled": True, "rdio_system": 1, "rdio_talkgroup": 1}).json()["id"]
+                                              "rdio_enabled": True, "rdio_system_ref": upload_system(admin, "rdio", 1), "rdio_talkgroup": 1}).json()["id"]
     call = bcfy_recording(ctx, target, tmp_path)
     ctx.set_setting("rdio_server", "https://rdio.example.com")
-    ctx.set_setting("rdio_api_key", ctx.secrets.seal("k"))
     await run_bcfy(ctx, [], post_status=500)
     with ctx.db() as session:
         job = session.scalar(select(UploadJob).where(UploadJob.recording_id == call))
     assert job.destination == "rdio" and job.next_attempt_at - time.time() > 30
+
+
+# --- Broadcastify keep-alive -------------------------------------------------
+def mp3_bytes(tmp_path, seconds=1.0) -> bytes:
+    path = tmp_path / f"{uuid.uuid4().hex}.mp3"
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+                    "-ar", "16000", "-ac", "1", str(path)], check=True)
+    return path.read_bytes()
+
+
+def make_keepalive(admin, target_id, tmp_path, interval=3600, enabled=True, audio=None):
+    return admin.post("/api/admin/keepalives", data={
+        "target_id": str(target_id), "interval_seconds": str(interval), "enabled": "true" if enabled else "false",
+    }, files={"audio": ("tone.mp3", audio if audio is not None else mp3_bytes(tmp_path), "audio/mpeg")})
+
+
+def make_schedule_due(ctx, schedule_id, when):
+    with ctx.db() as session:
+        schedule = session.get(KeepAliveSchedule, schedule_id)
+        schedule.created_at = when
+        schedule.next_attempt_at = 0.0
+        session.commit()
+
+
+def test_keepalive_admin_only(admin, ctx, app, tmp_path):
+    _, target = bcfy_target(admin)
+    add_user(ctx, "op@example.com", role="operator")
+    operator = client_for(app, "op@example.com")
+    assert operator.get("/api/admin/keepalives").status_code == 403
+    assert operator.post("/api/admin/keepalives", data={"target_id": str(target), "interval_seconds": "3600"},
+                         files={"audio": ("tone.mp3", mp3_bytes(tmp_path), "audio/mpeg")}).status_code == 403
+    assert client_for(app).get("/api/admin/keepalives").status_code == 401
+
+
+def test_keepalive_upload_validation_and_cleanup(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    plain = admin.post("/api/targets", json={"name": "Plain", "frequency_hz": 441_000_000, "modulation": "nfm"}).json()["id"]
+    assert make_keepalive(admin, plain, tmp_path).status_code == 422
+    assert make_keepalive(admin, target, tmp_path, interval=30).status_code == 422
+    assert admin.post("/api/admin/keepalives", data={"target_id": str(target), "interval_seconds": "3600"},
+                      files={"audio": ("bad.mp3", b"not audio", "audio/mpeg")}).status_code == 422
+    assert admin.get("/api/admin/keepalives").json()["schedules"] == []
+
+    created = make_keepalive(admin, target, tmp_path, interval=5400)
+    assert created.status_code == 201, created.text
+    schedule = created.json()
+    assert schedule["interval_seconds"] == 5400 and schedule["audio_duration"] == 1.0
+    assert schedule["target_eligible"] and schedule["last_upload"] is None
+    assert make_keepalive(admin, target, tmp_path).status_code == 409
+
+    with ctx.db() as session:
+        rel = session.get(KeepAliveSchedule, schedule["id"]).audio_rel_path
+    stored = keepalive.audio_path(ctx.cfg, rel)
+    assert stored and stored.is_file()
+
+    # Editing without a new file keeps the stored audio.
+    updated = admin.put(f"/api/admin/keepalives/{schedule['id']}", data={
+        "target_id": str(target), "interval_seconds": "7200", "enabled": "false",
+    })
+    assert updated.status_code == 200 and updated.json()["enabled"] is False and updated.json()["interval_seconds"] == 7200
+    assert stored.is_file()
+
+    assert admin.delete(f"/api/admin/keepalives/{schedule['id']}").status_code == 200
+    assert not stored.exists()
+
+
+async def test_keepalive_fires_after_inactivity_and_resets(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin, slot=3)
+    created = make_keepalive(admin, target, tmp_path, interval=3600)
+    assert created.status_code == 201, created.text
+    schedule_id = created.json()["id"]
+    make_schedule_due(ctx, schedule_id, time.time() - 3601)
+    seen = []
+    ctx.http_transport = bcfy_transport(seen)
+    assert await ctx.run_keepalives() == 1
+    assert len(seen) == 2 and seen[0].method == "POST" and seen[1].method == "PUT"
+    fields = form_fields(seen[0])
+    assert fields["systemId"]["body"] == "4242"
+    assert json.loads(fields["metadata"]["body"])["talkgroup"] == 3
+    with ctx.db() as session:
+        schedule = session.get(KeepAliveSchedule, schedule_id)
+        assert schedule.last_sent_at and schedule.last_error == ""
+        assert session.query(Recording).count() == 0 and session.query(UploadJob).count() == 0
+        fire = session.scalar(select(KeepAliveFire).where(KeepAliveFire.schedule_id == schedule_id))
+        assert fire.trigger == "auto" and fire.status == "sent"
+    listing = admin.get("/api/admin/keepalives").json()
+    assert listing["schedules"][0]["last_upload"]["kind"] == "fake"
+    assert listing["log"][0]["trigger"] == "auto" and listing["log"][0]["status"] == "sent"
+    assert await ctx.run_keepalives() == 0  # the fake send reset the timer
+
+
+async def test_genuine_broadcastify_upload_resets_keepalive(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    schedule_id = make_keepalive(admin, target, tmp_path, interval=3600).json()["id"]
+    make_schedule_due(ctx, schedule_id, time.time() - 7200)
+    bcfy_recording(ctx, target, tmp_path, started=time.time() - 5, duration=2)
+    seen = []
+    await run_bcfy(ctx, seen)
+    assert len(seen) == 2
+    with ctx.db() as session:
+        job = session.scalar(select(UploadJob).where(UploadJob.destination == "broadcastify"))
+        assert job.status == "done" and job.completed_at is not None
+    assert await ctx.run_keepalives() == 0
+    listing = admin.get("/api/admin/keepalives").json()
+    assert listing["schedules"][0]["last_upload"]["kind"] == "genuine"
+    assert listing["log"] == []
+
+
+async def test_keepalive_manual_trigger_and_failure(admin, ctx, tmp_path):
+    _, target = bcfy_target(admin)
+    schedule_id = make_keepalive(admin, target, tmp_path).json()["id"]
+    seen = []
+    ctx.http_transport = bcfy_transport(seen)
+    reply = admin.post(f"/api/admin/keepalives/{schedule_id}/send")
+    assert reply.status_code == 200 and "Sent" in reply.json()["detail"]
+    listing = admin.get("/api/admin/keepalives").json()
+    assert listing["log"][0]["trigger"] == "manual" and listing["log"][0]["status"] == "sent"
+    assert listing["schedules"][0]["last_upload"]["kind"] == "fake"
+
+    ctx.http_transport = bcfy_transport([], reply="1 Invalid-API-Key")
+    rejected = admin.post(f"/api/admin/keepalives/{schedule_id}/send")
+    assert rejected.status_code == 502 and "Invalid-API-Key" in rejected.text
+    listing = admin.get("/api/admin/keepalives").json()
+    assert listing["log"][0]["trigger"] == "manual" and listing["log"][0]["status"] == "failed"
+    assert "Invalid-API-Key" in listing["schedules"][0]["last_error"]
 
 
 # --- ACARS --------------------------------------------------------------------
@@ -1990,8 +2302,34 @@ def test_map_aircraft_link_to_their_messages(ctx, app, admin, tmp_path):
     ctx.update_tracks("adsb", ctx.local_node_id, "SER1", {"aircraft": [{"hex": "a00001"}, {"hex": "a12345"}, {"hex": "bbbbbb"}]})
     items = {a["hex"]: a for a in admin.get("/api/maps/adsb").json()["items"]}
     assert items["a00001"]["registration"] == "N1" and items["a00001"]["acars_count"] == 1 and items["a00001"]["acars_tail"] == "N1"
-    assert items["a12345"]["registration"] == "N9" and "acars_count" not in items["a12345"]
+    assert items["a12345"]["registration"] == "N9" and items["a12345"]["acars_tail"] == "N9" and "acars_count" not in items["a12345"]
     assert "registration" not in items["bbbbbb"]
+
+
+def test_messages_link_to_currently_tracked_aircraft(ctx, app, admin, tmp_path):
+    import gzip
+    db2 = tmp_path / "tar1090" / "db2"
+    db2.mkdir(parents=True)
+    (db2 / "A.js").write_bytes(gzip.compress(json.dumps({"children": ["A0"], "12345": ["N9"]}).encode()))
+    (db2 / "A0.js").write_bytes(gzip.compress(json.dumps({"children": [], "0001": ["N1", "C172"]}).encode()))
+    app.state.tar1090_dir = tmp_path / "tar1090"
+    ctx.update_tracks("adsb", ctx.local_node_id, "SER1", {"aircraft": [
+        {"hex": "a00001", "flight": "UAL123", "lat": 43.0, "lon": -77.0},
+        {"hex": "a00002", "r": "N2", "flight": "DL22", "lat": 44.0, "lon": -78.0},
+        {"hex": "a00003", "flight": "NOPOS"},
+    ]})
+    add_message(ctx, tail="N1", flight="UAL123", text="BY TAIL")
+    add_message(ctx, tail="N9", flight="UAL123", text="BY FLIGHT")
+    add_message(ctx, tail="N1", flight="OTHER", text="BY TAIL ONLY")
+    add_message(ctx, tail="N2", flight="DL22", text="BY RAW TAIL")
+    add_message(ctx, tail="N3", flight="NOPOS", text="NO POSITION")
+    add_message(ctx, tail="N4", flight="UNKNOWN", text="UNTRACKED")
+    items = {m["text"]: m for m in admin.get("/api/messages").json()["items"]}
+    assert items["BY TAIL"]["tracked"] == {"kind": "adsb", "ident": "a00001"}
+    assert items["BY FLIGHT"]["tracked"] == {"kind": "adsb", "ident": "a00001"}
+    assert items["BY TAIL ONLY"]["tracked"] == {"kind": "adsb", "ident": "a00001"}
+    assert items["BY RAW TAIL"]["tracked"] == {"kind": "adsb", "ident": "a00002"}
+    assert "tracked" not in items["NO POSITION"] and "tracked" not in items["UNTRACKED"]
 
 
 def test_retired_uses_dropped(tmp_path, admin):
@@ -2728,6 +3066,19 @@ def test_receiver_location_and_coverage(ctx, admin, listener):
     assert listener.get("/api/maps/adsb").json()["receivers"][0]["coverage"] == []  # moved: starts again
 
 
+def test_map_items_say_their_receiver_and_band(ctx, admin, listener):
+    make_source(admin, name="SDR 01")
+    ctx.update_tracks("adsb", ctx.local_node_id, "SER1", {"aircraft": [
+        {"hex": "a1", "type": "adsb_icao", "lat": 44.0, "lon": -77.0},
+        {"hex": "a2", "type": "adsr_icao", "lat": 44.1, "lon": -77.0},
+        {"hex": "a3", "type": "adsr_other"}]})
+    ctx.update_tracks("ais", ctx.local_node_id, "SER1", {"vessels": [{"mmsi": 123, "lat": 44.0, "lon": -77.0}]})
+    aircraft = {a["hex"]: a for a in listener.get("/api/maps/adsb").json()["items"]}
+    assert aircraft["a1"]["band"] == "1090" and aircraft["a1"]["receiver"] == "SDR 01"
+    assert aircraft["a2"]["band"] == "978" and aircraft["a3"]["band"] == "978"
+    assert listener.get("/api/maps/ais").json()["items"][0]["receiver"] == "SDR 01"
+
+
 def test_coverage_survives_a_restart(ctx, admin, tmp_path):
     source = make_source(admin)
     admin.put(f"/api/sources/{source}", json={"serial": "SER1", "name": "Roof", "lat": 43.0, "lon": -77.0}).raise_for_status()
@@ -2745,3 +3096,48 @@ def test_trails_forget_quiet_aircraft():
     trails.add([{"hex": "b2", "lat": 2, "lon": 2}], now=1000 + coverage.TRAIL_SECONDS + 5)
     assert trails.get("a1", now=1000 + coverage.TRAIL_SECONDS + 5) == [] and "a1" not in trails.points
     assert trails.get("b2", now=1000 + coverage.TRAIL_SECONDS + 5) == [[2, 2]]
+
+
+def test_a_target_can_say_what_its_used_for(admin, ctx):
+    made = admin.post("/api/targets", json={"name": "TN Dispatch", "frequency_hz": 153_125_000, "description": "Fire/EMS dispatch, Lebanon and Hebron"})
+    assert made.status_code == 201 and made.json()["description"] == "Fire/EMS dispatch, Lebanon and Hebron"
+    target = made.json()["id"]
+    assert admin.post("/api/targets", json={"name": "X", "frequency_hz": 153_125_000, "description": "x" * 501}).status_code == 422
+    assert admin.post("/api/targets", json={"name": "Plain", "frequency_hz": 154_000_000}).json()["description"] == ""
+    source = make_source(admin)
+    admin.post(f"/api/sources/{source}/assign", json={"target_id": target}).raise_for_status()
+    assert source_row(admin, source)["active_target"]["description"] == "Fire/EMS dispatch, Lebanon and Hebron"
+    # On a multi-channel SDR, each channel shows its own.
+    admin.put(f"/api/sources/{source}/channel-mode", json={"multichannel": True}).raise_for_status()
+    assert source_row(admin, source)["channels"][0]["description"] == "Fire/EMS dispatch, Lebanon and Hebron"
+
+
+# --- 978 UAT ----------------------------------------------------------------
+def test_a_target_on_978_needs_its_own_stick_and_readsb(ctx, admin):
+    # UAT is ADS-B's other band: an ADS-B target like the 1090 one, on its own SDR.
+    assert admin.post("/api/targets", json={
+        "name": "UAT", "frequency_hz": 978_000_000, "kind": "adsb", "modulation": "uat"}).status_code == 201
+    assert admin.post("/api/targets", json={
+        "name": "not radio", "frequency_hz": 978_000_000, "kind": "audio", "modulation": "uat"}).status_code == 422
+    source = make_source(admin, serial="SER2")
+    uat = admin.post("/api/targets", json={
+        "name": "UAT", "frequency_hz": 978_000_000, "kind": "adsb", "modulation": "uat"}).json()["id"]
+    assert admin.post(f"/api/sources/{source}/assign", json={"target_id": uat}).status_code == 200
+    spec = ctx.assignments()[ctx.local_node_id]["SER2"]
+    assert spec["modulation"] == "uat" and spec["frequency_hz"] == 978_000_000
+    assert spec["rtl_tcp_port"] == source_row(admin, source)["rtl_tcp_port"]  # dump978 serves on it
+    assert spec["own_readsb"] is True  # alone on this machine, so it runs one
+
+
+def test_a_978_receiver_feeds_its_neighbours_1090_readsb(ctx, admin):
+    first = make_source(admin, serial="SER1")
+    second = make_source(admin, serial="SER2")
+    legacy = admin.post("/api/targets", json={
+        "name": "1090", "frequency_hz": 1_090_000_000, "kind": "adsb", "modulation": "adsb"}).json()["id"]
+    uat = admin.post("/api/targets", json={
+        "name": "978", "frequency_hz": 978_000_000, "kind": "adsb", "modulation": "uat"}).json()["id"]
+    assert admin.post(f"/api/sources/{first}/assign", json={"target_id": legacy}).status_code == 200
+    assert admin.post(f"/api/sources/{second}/assign", json={"target_id": uat}).status_code == 200
+    specs = ctx.assignments()[ctx.local_node_id]
+    assert specs["SER1"]["uat_in"] == specs["SER2"]["rtl_tcp_port"]  # readsb reads its sibling's port
+    assert specs["SER2"]["own_readsb"] is False  # the 1090 receiver's readsb does the work

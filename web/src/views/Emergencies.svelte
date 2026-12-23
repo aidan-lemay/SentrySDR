@@ -13,14 +13,17 @@
   let error = $state('');
   let loaded = $state(false);
 
+  let generation = 0;
   async function load() {
+    const mine = ++generation;
     try {
       const reply = await api(`emergencies?${new URLSearchParams({ kind, order, limit: PAGE, offset })}`);
+      if (mine !== generation) return;  // a newer load, e.g. a filter switch, is on its way
       items = reply.items;
       total = reply.total;
       error = '';
     } catch (failure) {
-      error = failure.message;
+      if (mine === generation) error = failure.message;
     } finally {
       loaded = true;
     }
@@ -43,6 +46,7 @@
     e.altitude != null ? `${Math.round(e.altitude)} ft` : null,
     e.distance_km != null ? `${Math.round(e.distance_km)} km from ${e.source_name}` : `heard by ${e.source_name}`,
   ].filter(Boolean).join(', ');
+  const mapHref = (e) => `#/maps?kind=${e.kind}&select=${encodeURIComponent(e.ident)}`;
 
   onMount(() => {
     load();
@@ -51,7 +55,7 @@
   });
 </script>
 
-<p class="small">Every emergency any receiver has seen, kept as long as ACARS messages. A squawk counts once an aircraft has shown it for 10 seconds; AIS beacons and statuses count at once. Choose which ones alert you under Keywords and email.</p>
+<p class="small">Every emergency any receiver has seen. Choose which alert you under Alerts &gt; Settings.</p>
 {#if error}<div class="err" role="alert">{error}</div>{/if}
 <label class="field"><span>Show</span>
   <select value={kind} onchange={(event) => choose({ kind: event.target.value })}>
@@ -71,11 +75,15 @@
 <div class="box">
   {#each items as e (e.id)}
     <div class="call" class:important={!e.ended_at}>
-      <div><strong>{e.title}</strong> <span class="small mono dim">{e.kind === 'adsb' ? 'ICAO' : 'MMSI'} {e.ident.toUpperCase()}</span></div>
+      <div>
+        {#if e.tracked}<a href={mapHref(e)}><strong>{e.title}</strong></a>{:else}<strong>{e.title}</strong>{/if}
+        <span class="small mono dim">{e.kind === 'adsb' ? 'ICAO' : 'MMSI'} {#if e.tracked}<a href={mapHref(e)}>{e.ident.toUpperCase()}</a>{:else}{e.ident.toUpperCase()}{/if}</span>
+      </div>
       <div class="st-bad">{e.what}</div>
+      {#if e.codes?.length}<div class="small dim">Triggered by: <span class="mono">{e.codes.join(', ')}</span></div>{/if}
       <div class="small">{formatTime(e.first_seen)} to {e.ended_at ? formatTime(e.ended_at) : 'now, still showing'}</div>
       <div class="small dim">{where(e)}</div>
-      {#if !e.ended_at}<div class="small"><a href="#/maps">See it on the map</a></div>{/if}
+      {#if !e.ended_at}<div class="small">{#if e.tracked}<a href={mapHref(e)}>See it on the map</a>{:else}<span class="dim">Not currently tracked</span>{/if}</div>{/if}
     </div>
   {:else}
     {#if loaded}<p class="pad dim">None recorded.</p>{/if}

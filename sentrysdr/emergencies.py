@@ -94,6 +94,16 @@ def describe(codes) -> str:
     return ", ".join(one(c) for c in shown)
 
 
+def located_idents(kind: str, items: list[dict]) -> set[str]:
+    """Identifiers in these tracks that have a position the map can select."""
+    found = set()
+    for item in items:
+        ident = ident_for(kind, item)
+        if ident and _number(item.get("lat")) is not None and _number(item.get("lon")) is not None:
+            found.add(ident)
+    return found
+
+
 def distance_km(a: tuple[float, float], b: tuple[float, float]) -> float:
     lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
     h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
@@ -119,6 +129,23 @@ class Emergencies:
     def __init__(self, db):
         self.db = db
         self.watching: dict[tuple[str, str], Watch] = {}
+        self._sweep(db)
+
+    def _sweep(self, db) -> None:
+        """A restart in the middle of an event strands its row open in the database, since
+        only the in-memory watch knows when to end it. Anything not seen within the reuse
+        window can't be carried on any more, so end it as _expire would have."""
+        try:
+            with db() as session:
+                cutoff = time.time() - REUSE_SECONDS
+                stale = session.scalars(select(TrackEmergency).where(
+                    TrackEmergency.ended_at.is_(None), TrackEmergency.last_seen < cutoff)).all()
+                for event in stale:
+                    event.ended_at = event.last_seen
+                if stale:
+                    session.commit()
+        except Exception:
+            log.exception("couldn't close stranded emergencies at startup")
 
     def active(self, kind: str) -> dict[str, str]:
         """Aircraft or ships in a confirmed emergency now: ident -> what it is, for the map."""
@@ -136,6 +163,9 @@ class Emergencies:
             key = (kind, ident)
             watch = self.watching.get(key)
             if watch is None or now - watch.last_at > END_SECONDS:
+                if watch is not None and watch.event_id is not None:
+                    # It stalled out while we weren't looking: end its event exactly as _expire would.
+                    self._close(watch)
                 watch = self.watching[key] = Watch(first_at=now)
             if now - watch.last_at >= 1 or not watch.updates:
                 watch.updates += 1  # several receivers hearing it in the same second count once
@@ -159,14 +189,18 @@ class Emergencies:
                 continue
             del self.watching[key]
             if watch.event_id is not None:
-                try:
-                    with self.db() as session:
-                        event = session.get(TrackEmergency, watch.event_id)
-                        if event is not None:
-                            event.ended_at, event.last_seen = watch.last_at, watch.last_at
-                            session.commit()
-                except Exception:
-                    log.exception("couldn't close emergency %s", watch.event_id)
+                self._close(watch)
+
+    def _close(self, watch: Watch) -> None:
+        """End the event a watch opened: the emergency hasn't been seen for END_SECONDS."""
+        try:
+            with self.db() as session:
+                event = session.get(TrackEmergency, watch.event_id)
+                if event is not None:
+                    event.ended_at, event.last_seen = watch.last_at, watch.last_at
+                    session.commit()
+        except Exception:
+            log.exception("couldn't close emergency %s", watch.event_id)
 
     def _open(self, kind, ident, item, watch, node_id, serial, now) -> int:
         with self.db() as session:

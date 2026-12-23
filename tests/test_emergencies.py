@@ -78,6 +78,26 @@ def test_it_ends_and_a_new_one_is_a_new_event(ctx, monkeypatch):
     assert len(events(ctx)) == 2
 
 
+def test_a_sighting_after_a_gap_closes_the_stranded_event(ctx, monkeypatch):
+    """A reception gap longer than END_SECONDS, with no check() in between to expire the watch:
+    re-sighting the same ident must close the event it opened before starting fresh."""
+    clock = Clock(monkeypatch)
+    feed(ctx, clock, [aircraft()], times=6)
+    clock.forward(emergencies.END_SECONDS + 1)
+    feed(ctx, clock, [aircraft()], times=1)
+    [event] = events(ctx)
+    assert event.ended_at is not None and ctx.emergencies.active("adsb") == {}
+
+
+def test_a_restart_closes_events_stranded_open_since_before_it(ctx, monkeypatch):
+    clock = Clock(monkeypatch)
+    feed(ctx, clock, [aircraft()], times=6)
+    clock.forward(emergencies.REUSE_SECONDS + 1)
+    ctx.emergencies = emergencies.Emergencies(ctx.db)  # the startup sweep
+    [event] = events(ctx)
+    assert event.ended_at is not None and event.ended_at == event.last_seen
+
+
 def test_a_restart_carries_on_the_same_event(ctx, monkeypatch):
     clock = Clock(monkeypatch)
     feed(ctx, clock, [aircraft()], times=6)
@@ -144,11 +164,32 @@ def test_choices_shape_alerts(ctx, listener, monkeypatch):
     chosen = {c["code"] for c in choices["codes"] if c["chosen"]}
     assert "squawk_7700" in chosen and "ais_nuc" not in chosen and choices["km"] is None
     feed(ctx, clock, [aircraft(squawk="7600")], times=6)
-    assert [i["kind"] for i in listener.get("/api/alerts").json()["items"]] == ["emergency"]
+    [alert] = listener.get("/api/alerts").json()["items"]
+    assert alert["kind"] == "emergency" and alert["codes"] == ["squawk_7600"]
+    assert alert["ident"] == "a1b2c3" and alert["tracked"] is True
     listener.put("/api/me/emergency-alerts", json={"codes": ["squawk_7700"]}).raise_for_status()
     assert listener.get("/api/alerts").json()["items"] == []
     assert listener.put("/api/me/emergency-alerts", json={"codes": ["squawk_1234"]}).status_code == 422
     assert listener.put("/api/me/emergency-alerts", json={"codes": [], "km": 33}).status_code == 422
+
+
+def test_emergency_alert_shows_the_triggering_code(ctx, listener, monkeypatch):
+    clock = Clock(monkeypatch)
+    feed(ctx, clock, [aircraft(squawk=None, emergency="downed")], times=6)
+    [alert] = listener.get("/api/alerts").json()["items"]
+    assert alert["text"] == "Downed aircraft" and alert["codes"] == ["adsb_downed"]
+
+
+def test_emergency_links_require_a_current_track(ctx, listener, monkeypatch):
+    clock = Clock(monkeypatch)
+    feed(ctx, clock, [aircraft()], times=6)
+    [alert] = listener.get("/api/alerts").json()["items"]
+    [row] = listener.get("/api/emergencies").json()["items"]
+    assert alert["tracked"] is True and row["tracked"] is True
+    ctx.tracks["adsb"].clear()
+    [alert] = listener.get("/api/alerts").json()["items"]
+    [row] = listener.get("/api/emergencies").json()["items"]
+    assert alert["tracked"] is False and row["tracked"] is False
 
 
 def test_distance_choice(ctx, admin, listener, monkeypatch):

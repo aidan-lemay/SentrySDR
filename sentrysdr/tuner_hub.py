@@ -32,6 +32,7 @@ log = logging.getLogger("sentrysdr.tuner")
 SAMPLE_RATES = (250_000, 1_024_000, 1_536_000, 1_800_000, 2_048_000, 2_400_000)
 MODES = ("nfm", "am", "wfm", "wfm_stereo", "usb", "lsb", "cw")
 MAX_VIEWERS = 8
+MAX_VIEWERS_PER_USER = 2  # across rooms: one person can't take every slot on every tuner
 QUEUE_SIZE = 96  # frames waiting for one browser; past this its frames are dropped, not buffered
 # Waterfall rows stop being queued once this many frames are waiting, so on a link too slow for
 # everything the rest of the queue is kept for audio and messages: a missing row is barely seen,
@@ -39,6 +40,7 @@ QUEUE_SIZE = 96  # frames waiting for one browser; past this its frames are drop
 WATERFALL_ROOM = QUEUE_SIZE // 2
 SYNC_SECONDS = 3.0
 COMMANDS_PER_SECOND = 30
+SYNC_RETRIES = 5  # an empty room whose last sync couldn't be delivered is kept this many turns, then reaped
 
 
 @dataclass
@@ -78,6 +80,7 @@ class Room:
     viewers: dict[int, Viewer] = field(default_factory=dict)
     controller: int | None = None
     state: dict = field(default_factory=lambda: {"running": False})
+    retries: int = 0  # how many times the last (empty room's) sync has failed to reach the node
 
 
 class TunerError(Exception):
@@ -88,7 +91,7 @@ def clean_listen(raw: dict) -> dict | None:
     """A listener's choice from a browser, with only known fields, or None."""
     try:
         listen = {"frequency_hz": int(raw["frequency_hz"]), "mode": str(raw.get("mode", "nfm")),
-                  "deemphasis_us": int(raw.get("deemphasis_us", 75))}
+                  "deemphasis_us": int(raw.get("deemphasis_us", 75)), "morse": raw.get("morse") is True}
         if raw.get("bandwidth_hz") is not None:
             listen["bandwidth_hz"] = int(raw["bandwidth_hz"])
         if raw.get("squelch_db") is not None:
@@ -114,11 +117,15 @@ class TunerHub:
 
     # --- browsers -------------------------------------------------------------------------
     def join(self, key: tuple[int, str], user_id: int, name: str, is_admin: bool, can_own: bool = True) -> Viewer:
+        if sum(1 for other in self.rooms.values() for viewer in other.viewers.values()
+               if viewer.user_id == user_id) >= MAX_VIEWERS_PER_USER:
+            raise TunerError(f"You already have {MAX_VIEWERS_PER_USER} tuners open. Close one first.")
         room = self.rooms.setdefault(key, Room())
         if len(room.viewers) >= MAX_VIEWERS:
             raise TunerError(f"This tuner already has {MAX_VIEWERS} people on it. Try again later.")
         viewer = Viewer(next(self.ids), user_id, name, is_admin, can_own or is_admin)
         room.viewers[viewer.id] = viewer
+        room.retries = 0  # someone's back: the empty room's retry count starts over if it empties again
         self._sync(key)
         self._announce(key)
         return viewer
@@ -131,8 +138,11 @@ class TunerHub:
         if room.controller == viewer.id:
             room.controller = None  # free again: someone takes it, it isn't handed on by itself
         if not room.viewers:
-            self._sync(key)
-            del self.rooms[key]
+            # The node still has to hear that nobody's watching: without that its TunerSession
+            # keeps decoding for a listener who's gone. If the send failed, the room stays and
+            # run() keeps trying until the sync lands or the retries run out.
+            if self._sync(key) or room.retries >= SYNC_RETRIES:
+                del self.rooms[key]
             return
         self._announce(key)
 
@@ -152,6 +162,8 @@ class TunerHub:
             self.send(key[0], key[1], {"op": "listen", "listener": viewer.id, **listen})
             return
         if op == "claim":
+            if room.state.get("view_only"):
+                raise TunerError("This SDR is recording its channels, so nobody can move it. Pick your own frequency inside its span.")
             if not viewer.can_own:
                 raise TunerError("You can listen, but you don't have permission to tune this SDR.")
             if room.controller is not None and room.controller != viewer.id and not viewer.is_admin:
@@ -209,13 +221,20 @@ class TunerHub:
             if data.get("t") == "state":
                 was_running = room.state.get("running")
                 room.state = {key: data.get(key) for key in ("running", "center_hz", "rate", "gain_db", "error")}
+                if data.get("view_only"):
+                    # A recording multi-channel SDR: nobody moves it, and its channels show on the spectrum.
+                    room.state["view_only"] = True
+                    room.state["channels"] = [
+                        {"frequency_hz": int(c["frequency_hz"]), "name": str(c.get("name", ""))[:120], "modulation": str(c.get("modulation", ""))[:8]}
+                        for c in (data.get("channels") or [])[:32] if isinstance(c, dict) and isinstance(c.get("frequency_hz"), int)]
+                    room.controller = None
                 if room.state["running"] and not was_running:
                     self._sync((node_id, serial))  # a fresh session: tell it who's listening
                 self._announce((node_id, serial))
             elif data.get("t") == "rx":
                 viewer = room.viewers.get(data.get("listener"))
                 if viewer is not None:
-                    viewer.put(("text", json.dumps({key: data.get(key) for key in ("t", "level_db", "open", "inside", "stereo", "rds")})))
+                    viewer.put(("text", json.dumps({key: data.get(key) for key in ("t", "level_db", "open", "inside", "stereo", "rds", "morse")})))
 
     def node_gone(self, node_id: int) -> None:
         for (owner, serial), room in self.rooms.items():
@@ -224,11 +243,11 @@ class TunerHub:
                 self._announce((owner, serial))
 
     # --- keeping nodes and browsers up to date ------------------------------------------------
-    def _sync(self, key: tuple[int, str]) -> None:
+    def _sync(self, key: tuple[int, str]) -> bool:
         room = self.rooms.get(key)
         viewers = room.viewers.values() if room else []
-        self.send(key[0], key[1], {"op": "sync", "watching": bool(viewers),
-                                   "listeners": {str(v.id): v.listen for v in viewers if v.listen}})
+        return self.send(key[0], key[1], {"op": "sync", "watching": bool(viewers),
+                                          "listeners": {str(v.id): v.listen for v in viewers if v.listen}})
 
     def _announce(self, key: tuple[int, str]) -> None:
         room = self.rooms.get(key)
@@ -242,8 +261,8 @@ class TunerHub:
             viewer.put(("text", json.dumps({
                 "t": "state", **room.state, "viewers": len(room.viewers),
                 "controller": controller.name if controller else None, "you_control": mine,
-                "can_claim": viewer.can_own and controller is None,
-                "can_take": viewer.is_admin and controller is not None and not mine,
+                "can_claim": viewer.can_own and controller is None and not room.state.get("view_only"),
+                "can_take": viewer.is_admin and controller is not None and not mine and not room.state.get("view_only"),
                 "handover": others if mine else [],
             })))
 
@@ -252,4 +271,14 @@ class TunerHub:
         while True:
             await asyncio.sleep(SYNC_SECONDS)
             for key in list(self.rooms):
-                self._sync(key)
+                room = self.rooms.get(key)
+                if room is None:
+                    continue
+                if not room.viewers:
+                    # Everyone has gone but the last sync may not have reached the node. Retry
+                    # until it lands; the room only disappears once the node has stopped for it.
+                    room.retries += 1
+                    if self._sync(key) or room.retries >= SYNC_RETRIES:
+                        del self.rooms[key]
+                else:
+                    self._sync(key)

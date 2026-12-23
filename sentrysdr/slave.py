@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import time
+from collections import deque
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -31,6 +32,13 @@ RECONNECT_MAX = 60.0
 STATUS_SECONDS = 5
 HEALTH_SECONDS = 60
 MAX_WS_MESSAGE = 8 * 1024 * 1024
+# Tracks messages kept in memory while the link is down, so a master restart
+# doesn't lose decoded ACARS. Bounded like the disk spool, oldest dropped.
+TRACKS_BUFFER_MAX = 10000
+
+
+class NodeRevoked(Exception):
+    """The master revoked this node's key; run() must stop so the next start re-enrolls."""
 
 
 def encode_live_frame(serial: str, rate: int, pcm: bytes) -> bytes:
@@ -64,11 +72,12 @@ class Slave:
         self.status: dict[str, dict] = {}
         self.live_on: set[str] = set()
         self.outgoing: asyncio.Queue | None = None
+        self.tracks_buffer: deque[str] = deque()
         self.spool_event: asyncio.Event | None = None
         self.measure_tasks: set[asyncio.Task] = set()
         self.supervisor = Supervisor(
             cfg, self._spool_call, self._on_pcm, self._on_tracks, self._on_status, enumerate_fn,
-            tuner_out=self._on_tuner,
+            tuner_out=self._on_tuner, data_sink=self._on_data,
         )
 
     # --- engine callbacks -------------------------------------------------
@@ -102,7 +111,21 @@ class Slave:
             self._send(encode_live_frame(serial, rate, pcm))
 
     def _on_tracks(self, kind: str, serial: str, data: dict) -> None:
-        self._send(json.dumps({"t": "tracks", "kind": kind, "serial": serial, "data": data}))
+        message = json.dumps({"t": "tracks", "kind": kind, "serial": serial, "data": data})
+        if self.outgoing is None:
+            # The link is down; stored products must survive a master restart, so
+            # keep them for delivery on reconnect. Live PCM still gets dropped.
+            if len(self.tracks_buffer) == TRACKS_BUFFER_MAX:
+                log.warning("tracks buffer full, dropping oldest buffered message")
+                self.tracks_buffer.popleft()
+            self.tracks_buffer.append(message)
+            return
+        self._send(message)
+
+    async def _flush_tracks(self, send) -> None:
+        """Messages buffered while the link was down go out first, in order."""
+        while self.tracks_buffer:
+            await send(self.tracks_buffer.popleft())
 
     def _on_tuner(self, serial: str, kind: str, data) -> None:
         """A web tuner's output, for the master to pass on to whoever's watching."""
@@ -114,6 +137,13 @@ class Slave:
 
     def _on_status(self, serial: str, status: dict) -> None:
         self.status[serial] = status
+
+    def _on_data(self, serial: str, spec: dict, event: dict) -> None:
+        """A decoded data message, for the master to put in its recordings list."""
+        self._send(json.dumps({"t": "data", "serial": serial, "data": {
+            **event, "target_id": spec.get("target_id"), "frequency_hz": spec.get("frequency_hz"),
+            "modulation": spec.get("modulation"),
+        }}))
 
     def _send(self, message) -> None:
         if self.outgoing is not None and not self.outgoing.full():
@@ -234,7 +264,10 @@ class Slave:
 
             async def sender():
                 while True:
-                    await socket.send(await self.outgoing.get())
+                    if self.tracks_buffer:
+                        await self._flush_tracks(socket.send)
+                    else:
+                        await socket.send(await self.outgoing.get())
 
             async def status_loop():
                 while True:
@@ -274,8 +307,9 @@ class Slave:
             await asyncio.to_thread(self.save_assignments, clean)
             await self.supervisor.apply(clean)
         elif kind == "live":
-            serial = message.get("serial")
-            if serial in self.cfg.serials:
+            serial = message.get("serial")  # a serial, or serial#target for one channel
+            base, mark, channel = str(serial or "").partition("#")
+            if base in self.cfg.serials and (not mark or channel.isdigit()):
                 (self.live_on.add if message.get("on") else self.live_on.discard)(serial)
         elif kind == "tuner":
             serial, command = message.get("serial"), message.get("command")
@@ -300,11 +334,13 @@ class Slave:
         elif kind == "revoked":
             log.error("master revoked this node; removing the device key")
             self.key_file.unlink(missing_ok=True)
+            raise NodeRevoked()
 
     async def _measure(self, message: dict) -> None:
         reply = {"t": "measure_result", "id": str(message.get("id", ""))[:64], "ok": False}
         try:
-            request = {"op": "detect"} if message.get("op") == "detect" else pipelines.sanitize_measure(message)
+            op = message.get("op")
+            request = {"op": op} if op in ("detect", "benchmark") else pipelines.sanitize_measure(message)
             reply["result"] = await self.supervisor.measure(str(message.get("serial", "")), **request)
             reply["ok"] = True
         except (pipelines.SpecError, MeasureError) as exc:
@@ -330,6 +366,11 @@ class Slave:
                         try:
                             await self._link_once(key)
                         except asyncio.CancelledError:
+                            raise
+                        except NodeRevoked:
+                            # Retrying with the dead key is pointless; stop cleanly so the
+                            # next start re-enrolls (or reports the missing token).
+                            log.error("device key was revoked; stopping")
                             raise
                         except Exception as exc:
                             log.warning("master link lost: %s", exc)

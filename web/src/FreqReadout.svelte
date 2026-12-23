@@ -23,6 +23,9 @@
     if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       event.preventDefault();
       step(i, event.key === 'ArrowUp' ? 1 : -1);
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      step(i, 1);
     } else if (event.key === 'ArrowLeft' && i > 0) {
       event.preventDefault();
       refs[i - 1]?.focus();

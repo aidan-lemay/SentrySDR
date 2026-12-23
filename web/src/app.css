@@ -120,6 +120,7 @@ main { padding: .6rem; max-width: 1100px; margin: 0 auto; }
 .st-warn { color: var(--amber); }
 .st-bad { color: var(--red); font-weight: bold; }
 .flags { display: flex; flex-wrap: wrap; gap: 0 .9rem; }
+.band-dot { display: inline-block; width: .7em; height: .7em; margin-right: .25em; border-radius: 50%; vertical-align: baseline; }
 
 /* --- controls --- */
 button, .button {
@@ -236,6 +237,12 @@ audio { width: 100%; }
   .table td[data-label]::before { content: none; }
   .table td.wide-only { display: table-cell; }
   .table td.actions { width: 1%; }  /* as wide as its widest button, no wider */
+  /* Small columns state their share — sized for what they hold, and the same for every
+     role. The channel column takes whatever is left, so it grows with the stick's
+     channels instead of squeezing them, and never steals from the small ones. */
+  .table .w-source { width: 15%; }
+  .table .w-status { width: 18%; }
+  .table .w-when { width: 14%; }
   .table .title-cell { font-weight: normal; }
 
   .tabs { display: flex; flex-wrap: wrap; gap: 2px; margin-bottom: .75rem; }
@@ -271,6 +278,10 @@ audio { width: 100%; }
 .tuner-pane .field { display: block; margin: .4rem 0; }
 .tuner-pane .field > span:first-child { display: block; text-align: left; width: auto; margin-bottom: .15rem; }
 .tuner-pane .form-buttons { margin-left: 0; padding-left: 0; }
+@media (max-width: 760px) {
+  .tuner-body { grid-template-columns: 1fr; grid-template-rows: minmax(14rem, 1.2fr) minmax(14rem, 1fr); }
+  .tuner-plots { border-right: 0; border-bottom: 1px solid var(--rule); }
+}
 .tuner-pane .keyword-row { flex-wrap: wrap; }
 .tuner-grid { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: .45rem .5rem; align-items: center; }
 .tuner-grid > label, .tuner-grid > span { font-size: .875rem; }
@@ -280,6 +291,7 @@ audio { width: 100%; }
 .tuner-row button, .tuner-grid select, .tuner-grid input { min-height: 2rem; }
 .tuner-row > button { flex: 0 1 auto; min-width: 0; padding: 0 .55rem; }
 .tuner-meter { width: 100%; height: 1rem; }
+.tuner-morse { overflow-wrap: anywhere; white-space: pre-wrap; min-height: 1.4em; }
 .readout { display: inline-flex; align-items: baseline; font-size: 2rem; line-height: 1; padding: .15rem .4rem; background: var(--box); border: 1px solid var(--rule); }
 .readout-digit { cursor: ns-resize; padding: 0 .02em; }
 .readout-digit:hover, .readout-digit:focus { background: var(--button); outline: none; }

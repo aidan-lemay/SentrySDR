@@ -136,6 +136,21 @@ def test_confirmation_emails_are_limited(listener, outbox):
     assert len(outbox) == 3
 
 
+def test_an_email_ban_stops_alerts(ctx, admin, listener, outbox):
+    confirm(listener, outbox)
+    listener.post("/api/me/keywords", json={"word": "fire", "email": True}).raise_for_status()
+    assert admin.post("/api/admin/bans", json={"kind": "email", "value": "listen@example.com"}).status_code == 201
+    add_call(ctx, transcript="structure fire")
+    assert ctx.send_alert_emails() == 0
+
+
+def test_an_email_ban_also_blocks_confirmation(app, admin, listener, outbox):
+    listener.put("/api/me/email-alerts", json={"enabled": True}).raise_for_status()
+    u, token = link_params(outbox[-1], "#/email-confirm")
+    assert admin.post("/api/admin/bans", json={"kind": "email", "value": "listen@example.com"}).status_code == 201
+    assert client_for(app).post("/api/email/confirm", json={"u": u, "t": token}).status_code == 400
+
+
 def test_a_new_address_needs_confirming_again(ctx, listener, outbox):
     confirm(listener, outbox)
     listener.post("/api/me/keywords", json={"word": "fire", "email": True}).raise_for_status()

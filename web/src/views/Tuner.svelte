@@ -2,7 +2,7 @@
   // The web tuner. Without ?source= it lists the SDRs that are tuners now, inside the site.
   // With it, it's one tuner in the whole window, laid out like GQRX: the frequency across the top,
   // spectrum and waterfall on the left, and a tabbed panel of settings on the right.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api } from '../lib.js';
   import FreqReadout from '../FreqReadout.svelte';
   import TunerBookmarks from '../TunerBookmarks.svelte';
@@ -10,12 +10,21 @@
   let { route, user } = $props();
   const sourceId = $derived(Number(new URLSearchParams(route.split('?')[1] ?? '').get('source')) || null);
 
-  // Keep in step with sentrysdr/tuner.py: id, label, usual width, narrowest, widest.
+  // Keep in step with sentrysdr/tuner.py: id, label, usual width, narrowest, widest, and the
+  // width buttons offered (all inside the range, so the clamps in setBandwidth never bite).
   const MODES = [
-    ['nfm', 'NFM', 12500, 2500, 25000], ['am', 'AM', 10000, 2000, 20000], ['wfm', 'WFM mono', 180000, 50000, 220000],
-    ['wfm_stereo', 'WFM stereo', 180000, 120000, 220000], ['usb', 'USB', 2700, 500, 5000], ['lsb', 'LSB', 2700, 500, 5000],
-    ['cw', 'CW', 500, 100, 2000],
+    ['nfm', 'NFM', 12500, 2500, 25000, [6300, 12500, 25000]], ['am', 'AM', 10000, 2000, 20000, [5000, 8330, 10000, 20000]],
+    ['wfm', 'WFM broadcast', 180000, 50000, 220000, [100000, 180000, 220000]],
+    ['wfm_stereo', 'WFM stereo', 180000, 120000, 220000, [120000, 180000, 220000]],
+    ['usb', 'USB', 2700, 500, 5000, [1800, 2700, 3000]], ['lsb', 'LSB', 2700, 500, 5000, [1800, 2700, 3000]],
+    ['cw', 'CW', 500, 100, 2000, [200, 500, 1000]],
   ];
+
+  // Widths in kHz for the buttons and the mode labels; CW's are under 1 kHz.
+  function khzLabel(hz, unit = '') {
+    const text = String(Number((hz / 1000).toFixed(2)));  // trims trailing zeros: 6.3, 8.33, 0.5, 25
+    return `${text}${unit ? ` ${unit}` : ''}`;
+  }
   const RATES = [250000, 1024000, 1536000, 1800000, 2048000, 2400000];
   const STEPS = [10, 100, 1000, 5000, 6250, 10000, 12500, 25000, 100000];
   const DB_FLOOR = -130;
@@ -26,6 +35,7 @@
   let tuners = $state(null);
   let listError = $state('');
   async function loadTuners() {
+    if (document.hidden) return;
     try {
       tuners = await api('tuners');
       listError = '';
@@ -38,7 +48,8 @@
   const saved = (() => {
     try { return JSON.parse(localStorage.getItem('sentrysdr-tuner') || '{}'); } catch { return {}; }
   })();
-  let listen = $state({ frequency_hz: 0, mode: saved.mode ?? 'nfm', bandwidth_hz: null, deemphasis_us: saved.deemphasis_us ?? 75 });
+  let listen = $state({ frequency_hz: 0, mode: saved.mode ?? 'nfm', bandwidth_hz: null, deemphasis_us: saved.deemphasis_us ?? 75, morse: saved.morse ?? true });
+  const MORSE_MODES = ['cw', 'nfm', 'am'];  // keep in step with sentrysdr/tuner.py
   let step = $state(saved.step ?? 12500);
   let volume = $state(saved.volume ?? 0.8);
   let muted = $state(false);
@@ -53,7 +64,7 @@
   let tab = $state('receiver');
 
   let sdr = $state({ running: false });
-  let rx = $state({ level_db: DB_FLOOR, open: false, inside: true, stereo: false, rds: null });
+  let rx = $state({ level_db: DB_FLOOR, open: false, inside: true, stereo: false, rds: null, morse: null });
   let error = $state('');
   let fatal = $state('');
   let sourceName = $state('');
@@ -89,7 +100,7 @@
 
   function remember() {
     try {
-      localStorage.setItem('sentrysdr-tuner', JSON.stringify({ mode: listen.mode, deemphasis_us: listen.deemphasis_us, step, volume, split, averaging,
+      localStorage.setItem('sentrysdr-tuner', JSON.stringify({ mode: listen.mode, deemphasis_us: listen.deemphasis_us, morse: listen.morse, step, volume, split, averaging,
         ...(rangeSet ? { low: range.low, high: range.high } : {}) }));
       if (listen.frequency_hz) localStorage.setItem(`sentrysdr-tuner-${sourceId}`, String(listen.frequency_hz));
     } catch { /* private window: not remembered */ }
@@ -131,7 +142,7 @@
     const target = snap ? Math.round(hz / step) * step : Math.round(hz);
     if (span && (target < span.low || target > span.high)) {
       if (!owner) {
-        error = `${mhz(target)} MHz is outside this SDR's span. ${sdr.controller ? `${sdr.controller} owns the tuner and can move it.` : 'Whoever takes the tuner can move it.'}`;
+        error = `${mhz(target)} MHz is outside this SDR's span. ${sdr.view_only ? 'It\'s recording its channels, so it can\'t be moved.' : sdr.controller ? `${sdr.controller} owns the tuner and can move it.` : 'Whoever takes the tuner can move it.'}`;
         return;
       }
       send({ t: 'center', hz: Math.round(target - sdr.rate / 4) });
@@ -419,11 +430,20 @@
 
   // Bookmarks as labels across the top, as in GQRX: a line in the folder's color down to the
   // frequency, the name in ordinary text. Three rows, so near neighbors don't sit on each other.
+  // A recording multi-channel SDR's channels, labelled in red. Clicking one tunes to it, like a bookmark.
+  const RECORDED_WIDTHS = { nfm: 12500, fm: 16000, am: 10000 };
+  function recordedMarks() {
+    return (sdr.view_only ? sdr.channels ?? [] : []).map((c) => ({
+      frequency_hz: c.frequency_hz, name: `● ${c.name}`, color: css('--red') || '#c00000',
+      mode: c.modulation === 'am' ? 'am' : 'nfm', bandwidth_hz: RECORDED_WIDTHS[c.modulation] ?? null,
+    }));
+  }
+
   function drawMarks(context, x, width, plotHeight) {
     markRects = [];
     const rows = [-Infinity, -Infinity, -Infinity];
     context.font = '11px sans-serif';
-    for (const mark of marks) {
+    for (const mark of [...marks, ...recordedMarks()]) {
       if (mark.frequency_hz < span.low || mark.frequency_hz > span.high) continue;
       const px = Math.round(x(mark.frequency_hz)) + 0.5;
       const label = mark.name.length > 18 ? `${mark.name.slice(0, 17)}…` : mark.name;
@@ -456,9 +476,11 @@
   $effect(() => {
     range.low; range.high;  // a contrast change repaints everything kept
     if (range.low >= range.high) return;
-    redrawWaterfall();
-    drawSpectrum();
-    remember();
+    untrack(() => {  // only range.low/high trigger this; the repaint itself reads lots of state
+      redrawWaterfall();
+      drawSpectrum();
+      remember();
+    });
   });
 
   $effect(() => {
@@ -584,21 +606,33 @@
 
 {#if !sourceId}
   <h1>Tuner</h1>
-  <p class="small">Tune around with an SDR from here, like GQRX: a waterfall, any frequency the stick reaches, and your own choice of mode. One person at a time owns a tuner and moves it; anyone else on it picks their own channel inside its span. An SDR becomes a tuner when it's assigned a Tuner target on the Sources page. Each opens in its own window.</p>
+  <p class="small">Tune around with an SDR from here, like GQRX: a waterfall, any frequency the stick reaches, and your own choice of mode. One person at a time owns a tuner and moves it; anyone else on it picks their own channel inside its span. An SDR becomes a tuner when it's assigned a Tuner target on the Sources page. A multi-channel SDR can be opened too while it records, view only: listen anywhere inside its span, but it can't be moved. Each opens in its own window.</p>
   {#if listError}<div class="err" role="alert">{listError}</div>{/if}
   <div class="box">
-    {#each tuners ?? [] as t (t.source_id)}
+    {#snippet tunerItem(t)}
       <div class="call">
         <div><strong>{t.name}</strong> <span class="small dim">on {t.node_name}</span></div>
         <div class="small">
-          {#if t.error}<span class="st-bad">{t.error}</span>{:else if t.state === 'listening'}<span class="st-ok">Ready</span>{:else}{t.state || 'Starting'}{/if}
+          {#if t.error}<span class="st-bad">{t.error}</span>{:else if t.state === 'listening'}<span class="st-ok">Ready</span>{:else}{t.state || 'Starting'}{/if}{t.view_only ? ', recording: view only' : ''}
           {#if t.viewers}, {t.viewers} {t.viewers === 1 ? 'person' : 'people'} on it{t.controller ? `, owned by ${t.controller}` : ''}{/if}
         </div>
         <div class="buttons"><a class="button" href={`#/tuner?source=${t.source_id}`} target="_blank" rel="noopener">Open tuner</a></div>
       </div>
+    {/snippet}
+    {#each (tuners ?? []).filter((t) => !t.view_only) as t (t.source_id)}
+      {@render tunerItem(t)}
     {:else}
-      {#if tuners}<p class="pad dim">No SDR is a tuner right now. Add a target of type Tuner under Targets, then assign it to an SDR on the Sources page.</p>{/if}
+      {#if tuners && !tuners.length}<p class="pad dim">No SDR is a tuner right now. Add a target of type Tuner under Targets, then assign it to an SDR on the Sources page.</p>{/if}
     {/each}
+    {#if tuners?.some((t) => t.view_only)}
+      <!-- Starts closed every visit on purpose: the recording SDRs are the quiet ones. -->
+      <details class="tuner-viewonly">
+        <summary class="small">Recording SDRs (view only)</summary>
+        {#each tuners.filter((t) => t.view_only) as t (t.source_id)}
+          {@render tunerItem(t)}
+        {/each}
+      </details>
+    {/if}
   </div>
 {:else}
   <div class="tuner-app">
@@ -620,6 +654,7 @@
         <strong>{sourceName || 'Tuner'}:</strong>
         {#if !connected}<span class="st-warn">connecting...</span>
         {:else if !sdr.running}<span class="st-warn">{sdr.error || 'starting, or not running'}</span>
+        {:else if sdr.view_only}<span class="st-warn">recording {sdr.channels?.length ?? 0} channel{sdr.channels?.length === 1 ? '' : 's'}: view only.</span> Listen anywhere inside its span; it can't be moved.
         {:else if owner}you own this tuner.
         {:else if sdr.controller}{sdr.controller} owns this tuner.
         {:else}nobody owns this tuner.{/if}
@@ -640,7 +675,7 @@
     <div class="tuner-body">
       <!-- svelte-ignore a11y_no_static_element_interactions: the readout, Go to and the panel do the same by keyboard -->
       <div class="tuner-plots" bind:this={plots} style:cursor={cursor} style:grid-template-rows={`${split}% 1fr`}
-        onpointerdown={onDown} onpointermove={onMove} onpointerup={onUp} onpointerleave={onLeave} onwheel={onWheel}>
+        onpointerdown={onDown} onpointermove={onMove} onpointerup={onUp} onpointercancel={onUp} onpointerleave={onLeave} onwheel={onWheel}>
         <canvas class="tuner-spectrum" bind:this={spectrumCanvas} aria-label="Spectrum"></canvas>
         <canvas class="tuner-waterfall" bind:this={waterfallCanvas} width="1024" height={HISTORY} aria-label="Waterfall"></canvas>
         {#if hover}
@@ -661,7 +696,7 @@
             <div class="tuner-grid">
               <label for="tuner-mode">Mode</label>
               <select id="tuner-mode" value={listen.mode} onchange={(event) => setMode(event.target.value)}>
-                {#each MODES as [id, label] (id)}<option value={id}>{label}</option>{/each}
+                {#each MODES as [id, label, usual] (id)}<option value={id}>{label} ({khzLabel(usual, usual < 1000 ? 'Hz' : 'kHz')})</option>{/each}
               </select>
               <label for="tuner-bw">Filter</label>
               <div class="tuner-row">
@@ -671,9 +706,10 @@
               </div>
               <span></span>
               <div class="tuner-row">
-                <button onclick={() => setBandwidth(modeInfo[2] / 2)}>Narrow</button>
-                <button onclick={() => setBandwidth(modeInfo[2])}>Normal</button>
-                <button onclick={() => setBandwidth(modeInfo[2] * 1.6)}>Wide</button>
+                {#each modeInfo[5] as widthHz (widthHz)}
+                  <button class:active={bandwidth === widthHz} onclick={() => setBandwidth(widthHz)}>{khzLabel(widthHz)}</button>
+                {/each}
+                <span class="small">kHz</span>
               </div>
               <label for="tuner-step">Step</label>
               <select id="tuner-step" bind:value={step} onchange={remember}>
@@ -692,6 +728,12 @@
                 <input id="tuner-volume" type="range" min="0" max="2" step="0.05" bind:value={volume} onchange={remember} />
                 <label class="small"><input type="checkbox" bind:checked={muted} /> Mute</label>
               </div>
+              {#if MORSE_MODES.includes(listen.mode)}
+                <span>Morse</span>
+                <label class="small" title={listen.mode === 'cw' ? 'Decodes the CW you hear.' : 'Decodes a Morse ID sent as a tone, such as a repeater or VOR identifying itself.'}>
+                  <input type="checkbox" bind:checked={listen.morse} onchange={sendListen} /> Decode{listen.mode === 'cw' ? '' : ' IDs sent as a tone'}
+                </label>
+              {/if}
               {#if listen.mode === 'wfm' || listen.mode === 'wfm_stereo'}
                 <label for="tuner-deemph">De-emphasis</label>
                 <select id="tuner-deemph" bind:value={listen.deemphasis_us} onchange={sendListen}>
@@ -707,6 +749,13 @@
               {#if rx.rds && (rx.rds.ps || rx.rds.rt)}
                 <span>RDS</span>
                 <div><strong class="mono">{rx.rds.ps}</strong> <span class="small dim mono">{rx.rds.pi}</span>{#if rx.rds.rt}<div class="small">{rx.rds.rt}</div>{/if}</div>
+              {/if}
+              {#if listen.morse && MORSE_MODES.includes(listen.mode)}
+                <span>Decoded</span>
+                <div>
+                  <div class="mono tuner-morse" aria-live="polite">{rx.morse?.text || '…'}</div>
+                  <div class="small dim">{rx.morse?.wpm ? `About ${rx.morse.wpm} WPM` : 'Listening for Morse'}{rx.morse?.tone_hz ? `, ${rx.morse.tone_hz} Hz tone` : ''}</div>
+                </div>
               {/if}
             </div>
             {#if owner}
@@ -770,3 +819,9 @@
     </div>
   </div>
 {/if}
+
+<style>
+  /* The width button you're on, like the tabs above. */
+  .tuner-pane :global(button.active) { background: var(--box); font-weight: bold; }
+  .tuner-viewonly > summary { cursor: pointer; }
+</style>

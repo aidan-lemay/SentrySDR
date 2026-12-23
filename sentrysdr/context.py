@@ -11,9 +11,11 @@ import os
 import re
 import shutil
 import signal
+import threading
 import time
 import uuid
 from datetime import datetime
+from types import SimpleNamespace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,12 +23,12 @@ import httpx
 from sqlalchemy import delete, func, or_, select
 
 from . import aio
-from . import BUILD_ID, __version__, acars, capabilities, coverage, emergencies, health, notify, pipelines, schedule, uploaders
+from . import BUILD_ID, __version__, acars, capabilities, coverage, emergencies, health, keepalive, notify, pipelines, schedule, toneouts, uploaders
 from .config import Config
-from .engine import UNPLUGGED, MeasureError, Supervisor
+from .engine import UNPLUGGED, MeasureError, Supervisor, clean_unit_id
 from .live import LiveHub
 from .tuner_hub import TunerHub
-from .models import AcarsMessage, AuditLog, TrackEmergency, BroadcastifySystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
+from .models import AcarsMessage, AuditLog, KeepAliveSchedule, PeerLink, ToneOut, ToneTable, TrackEmergency, UploadSystem, Node, Recorder, Recording, SdrProfile, Setting, Source, Target, UploadJob, UserSession, make_session_factory
 from .sdr import enumerate_serials
 from .security import RateLimiter, SecretBox
 
@@ -55,7 +57,7 @@ SETTING_DEFAULTS = {
     "smtp_username": "",
     "smtp_from": "",
 }
-SECRET_SETTINGS = {"rdio_api_key", "clearcut_api_key", "smtp_password"}
+SECRET_SETTINGS = {"smtp_password"}  # upload keys are on each UploadSystem
 EMAIL_SECONDS = 30
 ACKNOWLEDGEABLE = {"uploads.failed"}  # warnings about things that happened, rather than a state that clears itself
 EMAIL_RETRY_SECONDS = 300
@@ -91,10 +93,10 @@ def clean_track_items(items, strict: bool = True) -> list[dict]:
         return []
     return [clean_track_value(item, 0, strict) for item in items[:MAX_TRACK_ITEMS] if isinstance(item, dict)]
 UPLOAD_MAX_ATTEMPTS = 12
-BROADCASTIFY_RETRY_SECONDS = 10
-# Broadcastify refuses a call this long after it started ("REJECTED-CALL-SKEW-TOO-LONG"): 63 seconds
-# was refused in production. Past this, sending would only waste the attempt.
-BROADCASTIFY_LATE_SECONDS = 58
+BROADCASTIFY_RETRY_SECONDS = 2
+# Broadcastify compares the call's end with its clock and refuses anything more than 15 seconds off
+# ("REJECTED-CALL-SKEW-TOO-LONG"). Past this, sending would only waste the attempt.
+BROADCASTIFY_LATE_SECONDS = 15
 BROADCASTIFY_AT_ONCE = 3  # calls sent together, so one slow reply doesn't make the next late
 UPLOAD_LANES = ("broadcastify", "clearcut", "rdio")
 DUPLICATE_UPLOAD_NOTE = "Skipped: another SDR on this channel already recorded this call."
@@ -102,11 +104,12 @@ DUPLICATE_UPLOAD_NOTE = "Skipped: another SDR on this channel already recorded t
 TRANSCRIPT_WINDOW_SECONDS = 86400
 TRANSCRIPT_POLL_SECONDS = 60
 TRANSCRIPT_MAX_LOOKUPS = 20
-NODE_OFFLINE_SECONDS = 45
 NODE_OFFLINE_WARN_SECONDS = 300
 CLOCK_SKEW_WARN_SECONDS = 5
 DISK_WARN_BYTES = 2_000_000_000
 DISK_WARN_FRACTION = 0.05
+DATA_DEDUPE_SECONDS = 30  # a status broadcast repeats; one row per distinct message is enough
+DATA_LIMIT_PER_MINUTE = 120  # a busy control channel still can't fill the recordings table
 
 
 def setup_logging(cfg: Config) -> None:
@@ -126,10 +129,28 @@ def setup_logging(cfg: Config) -> None:
     root.addHandler(stream)
 
 
+def clean_benchmark(raw: dict) -> dict:
+    """A node's machine check, as it reports it."""
+    def share(value) -> float:
+        value = float(value)
+        if not math.isfinite(value) or not 0 <= value <= 100:
+            raise ValueError("out of range")
+        return round(value, 4)
+
+    def span(part: dict) -> dict:
+        recommended = int(part["recommended"])
+        if not 0 <= recommended <= pipelines.MULTI_MAX_CHANNELS or int(part["rate"]) not in pipelines.MULTI_RATES:
+            raise ValueError("out of range")
+        return {"rate": int(part["rate"]), "fixed": share(part["fixed"]), "per_channel": share(part["per_channel"]),
+                "recommended": recommended}
+    return {"typical": span(raw["typical"]), "widest": span(raw["widest"]),
+            "target_load": share(raw["target_load"]), "overhead": share(raw["overhead"])}
+
+
 class Context:
     def __init__(self, cfg: Config, enumerate_fn=enumerate_serials):
         self.cfg = cfg
-        for path in (cfg.data_dir, cfg.recordings_dir, cfg.log_dir):
+        for path in (cfg.data_dir, cfg.recordings_dir, cfg.log_dir, keepalive.audio_dir(cfg)):
             path.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
             cfg.data_dir.chmod(0o750)
@@ -144,8 +165,15 @@ class Context:
         self._coverage_saved = 0.0
         self._receivers: tuple[float, dict] = (0.0, {})  # (when read, {(node, serial): (source id, lat, lon)})
         self.tracks: dict[str, dict[str, dict]] = {"adsb": {}, "ais": {}}
+        self._tracks_lock = threading.Lock()  # update_tracks runs on the loop, the readers on threadpool threads
+        self._data_seen: dict[tuple[str, str, int | None, str], float] = {}
+        self._data_lock = threading.Lock()
+        self._keepalive_active: set[int] = set()  # schedules with a send in flight
+        self._station_id: str | None = None  # cached airframes_station_id, read per message by the ingest thread
         self.live = LiveHub(cfg, self._live_demand)
         self.node_links: dict[int, object] = {}
+        self.peer_connectors: list = []  # our side of each peer link we share feeds over
+        self.peer_grants: dict[int, dict] = {}  # each peer's hello grants, for live demands
         self.tuners = TunerHub(self._tuner_send)
         self.acars_duplicates = acars.Duplicates()
         self.airframes = acars.AirframesFeed()
@@ -205,6 +233,8 @@ class Context:
             session.commit()
         if key == "map_tile_url":
             self._tile_origin = None
+        elif key == "airframes_station_id":
+            self._station_id = None
 
     def tile_origin(self) -> str:
         """Origin of the map tile server, cached because every response's CSP uses it."""
@@ -212,6 +242,12 @@ class Context:
             parts = urlsplit(self.get_setting("map_tile_url").replace("{s}", "a"))
             self._tile_origin = f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
         return self._tile_origin
+
+    def airframes_station_id(self) -> str:
+        """Cached: the ACARS ingest thread looks it up for every message, but it changes rarely."""
+        if self._station_id is None:
+            self._station_id = self.get_setting("airframes_station_id")
+        return self._station_id
 
     def get_secret(self, key: str) -> str:
         stored = self.get_setting(key)
@@ -242,14 +278,26 @@ class Context:
             return True
         return node.id in self.node_links
 
-    def live_key(self, node_id: int, serial: str) -> str:
-        return f"{node_id}:{serial}"
+    def live_key(self, node_id: int, serial: str, channel: int | None = None) -> str:
+        """One SDR's live stream, or one channel's on a multi-channel SDR."""
+        return f"{node_id}:{serial}" if channel is None else f"{node_id}:{serial}#{channel}"
 
     def _live_demand(self, key: str, on: bool) -> None:
         node_id, _, serial = key.partition(":")
         link = self.node_links.get(int(node_id))
-        if link is not None:
-            link.request_live(serial, on)
+        if link is None:
+            return
+        if getattr(link, "is_peer", False) and not self.peer_grants.get(int(node_id), {}).get("listen"):
+            return  # the peer's hello didn't grant live audio, so we never ask for it
+        frequency_hz = None
+        _, mark, channel = serial.partition("#")
+        if mark and channel.isdigit():
+            # A peer's channel ids mean nothing here. Its frequency is the bridge: the
+            # sharer maps it to the same channel on its own SDR.
+            with self.db() as session:
+                target = session.get(Target, int(channel))
+                frequency_hz = target.frequency_hz if target else None
+        link.request_live(serial, on, frequency_hz=frequency_hz)
 
     def update_tracks(self, kind: str, node_id: int, serial: str, data: dict) -> None:
         if kind == "acars":
@@ -257,7 +305,16 @@ class Context:
             if self.limiter.blocked(key, ACARS_LIMIT_PER_MINUTE, 60):
                 return  # a flood, whatever its cause, mustn't fill the database
             self.limiter.hit(key, 60)
-            self.ingest_acars(node_id, serial, data)
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not None and running is self.loop:
+                # Two sessions and a commit each; at the message ceiling that's too many loop stalls.
+                future = self.loop.run_in_executor(None, self.ingest_acars, node_id, serial, data)
+                future.add_done_callback(self._log_ingest_failure)
+            else:
+                self.ingest_acars(node_id, serial, data)
             return
         field = "aircraft" if kind == "adsb" else "vessels"
         data = {field: clean_track_items(data.get(field), strict=kind == "adsb")}
@@ -265,7 +322,14 @@ class Context:
             self.trails.add(data["aircraft"])
             self._widen_coverage(node_id, serial, data["aircraft"])
         self.emergencies.check(kind, node_id, serial, data[field])
-        self.tracks.setdefault(kind, {})[f"{node_id}:{serial}"] = {"at": time.time(), "data": data}
+        with self._tracks_lock:
+            self.tracks.setdefault(kind, {})[f"{node_id}:{serial}"] = {
+                "at": time.time(), "data": data, "node_id": node_id, "serial": serial}
+
+    def _log_ingest_failure(self, future) -> None:
+        """The ACARS ingest runs unawaited; a database error would otherwise vanish."""
+        if future.exception() is not None:
+            log.error("couldn't store an ACARS message: %s", future.exception())
 
     def ingest_acars(self, node_id: int, serial: str, data: dict) -> None:
         """Store one decoded ACARS message, and feed it on if its target says so."""
@@ -285,7 +349,7 @@ class Context:
             target = session.get(Target, target_id) if target_id else None
             if target is not None and target.kind != "acars":
                 target = None
-            station = self.get_setting("airframes_station_id")
+            station = self.airframes_station_id()
             feed = bool(target and target.airframes_enabled and station)
             session.add(AcarsMessage(
                 received_at=time.time(), node_name=node.name if node else "", serial=serial[:64],
@@ -295,9 +359,13 @@ class Context:
             session.commit()
         if feed and self.loop is not None:
             payload = acars.feed_payload(raw, station)
-            task = self.loop.create_task(self.airframes.send(self.get_setting("airframes_feed"), payload))
-            self.tasks.append(task)
-            task.add_done_callback(lambda done: done in self.tasks and self.tasks.remove(done))
+            # This may run on an executor thread, so hand the task creation to the loop.
+            self.loop.call_soon_threadsafe(self._feed_airframes, self.get_setting("airframes_feed"), payload)
+
+    def _feed_airframes(self, url: str, payload) -> None:
+        task = self.loop.create_task(self.airframes.send(url, payload))
+        self.tasks.append(task)
+        task.add_done_callback(lambda done: done in self.tasks and self.tasks.remove(done))
 
     # --- receiver locations and coverage ------------------------------------
     def receiver_locations(self) -> dict:
@@ -341,17 +409,53 @@ class Context:
         self._receivers = (0.0, {})
         self.save_coverage()
 
-    def current_tracks(self, kind: str) -> list[dict]:
-        """Merge every receiver's view. The freshest report wins for duplicates."""
+    def current_tracks(self, kind: str, receiver_names: dict[tuple[int, str], str] | None = None) -> list[dict]:
+        """Merge every receiver's view. The freshest report wins for duplicates.
+
+        With receiver_names, each item also says which source reported it: the source whose
+        report was freshest for that aircraft or ship."""
         field, identity = ("aircraft", "hex") if kind == "adsb" else ("vessels", "mmsi")
         cutoff = time.time() - TRACK_EXPIRY_SECONDS
         merged: dict[str, dict] = {}
-        for report in sorted(self.tracks.get(kind, {}).values(), key=lambda r: r["at"]):
+        with self._tracks_lock:
+            reports = list(self.tracks.get(kind, {}).values())
+        for report in sorted(reports, key=lambda r: r["at"]):
             if report["at"] >= cutoff:
+                name = None
+                if receiver_names is not None:
+                    name = receiver_names.get((report["node_id"], report["serial"])) or report["serial"]
                 for item in report["data"].get(field, []):
                     if isinstance(item, dict) and item.get(identity) is not None:
-                        merged[str(item[identity])] = item
+                        merged[str(item[identity])] = {**item, "receiver": name} if name is not None else item
         return list(merged.values())
+
+    # --- peer manifest ----------------------------------------------------
+    def accept_peer(self, node_id: int, name: str, version: str | None, build: str | None,
+                    manifest: list[dict], grants: dict) -> None:
+        """Take a peer's hello: identify it and upsert the sources it shares. Its grants
+        are stored on the Node row and the link's own row, so the admin page keeps them
+        between visits."""
+        with self.db() as session:
+            node = session.get(Node, node_id)
+            if node is None:
+                return
+            node.name, node.serials = name or node.name, [item["serial"] for item in manifest]
+            node.version, node.build, node.grants = version, build, grants
+            self.peer_grants[node_id] = grants
+            link = session.scalar(select(PeerLink).where(PeerLink.node_id == node_id))
+            if link is not None:
+                link.grants, link.last_seen, link.last_error = grants, time.time(), ""
+            for item in manifest:
+                source = session.scalar(
+                    select(Source).where(Source.node_id == node_id, Source.serial == item["serial"]))
+                if source is None:
+                    source = Source(node_id=node_id, serial=item["serial"])
+                    session.add(source)
+                source.name, source.multichannel = item["name"], item["multichannel"]
+                source.peer_meta = {"kind": item["kind"], "modulation": item["modulation"],
+                                    "frequency_hz": item["frequency_hz"]}
+            session.commit()
+        self.kick()
 
     # --- desired state ----------------------------------------------------
     def assignments(self, local_now: datetime | None = None) -> dict[int, dict[str, dict]]:
@@ -359,36 +463,156 @@ class Context:
         local_now = local_now or datetime.now(self.cfg.tz)
         with self.db() as session:
             recorders = list(session.scalars(select(Recorder)))
-            winners = schedule.resolve(recorders, local_now)
             result: dict[int, dict[str, dict]] = {}
-            for source_id, recorder in winners.items():
+            for source_id, (actives, bases) in schedule.resolve_sets(recorders, local_now).items():
                 source = session.get(Source, source_id)
-                target = session.get(Target, recorder.target_id)
-                if source is None or target is None:
+                if source is None:
                     continue
-                profile = session.scalar(select(SdrProfile).where(
-                    SdrProfile.source_id == source.id, SdrProfile.target_id == target.id,
-                ))
+                node = session.get(Node, source.node_id)
+                if node is not None and node.is_peer:
+                    # A peer keeps control of its own SDRs. An adoption recorder still shows
+                    # on the source and names the target that runs on incoming calls, but no
+                    # assignment is ever pushed at a peer.
+                    continue
                 try:
-                    spec = pipelines.sanitize_spec({
-                        "recorder_id": recorder.id, "recorder_name": recorder.name,
-                        "source_id": source.id, "source_name": source.name,
-                        "target_id": target.id, "target_name": target.name,
-                        "kind": target.kind, "frequency_hz": target.frequency_hz,
-                        "modulation": target.modulation,
-                        "squelch": profile.squelch if profile else target.squelch,
-                        "gain_db": profile.gain_db if profile else source.gain_db,
-                        "ppm": source.ppm, "volume_db": target.volume_db or 0,
-                        "channels": target.acars_channels or [] if target.kind == "acars" else [],
-                        "feeds": target.feeds or {} if target.kind in ("adsb", "ais") else {},
-                        "feeder_uuid": source.feeder_uuid,
-                        "rtl_tcp_port": source.rtl_tcp_port if target.kind == "rtltcp" else None,
-                    })
+                    running, multi, _ = self.running_recorders(session, source, actives, bases)
+                    spec = None
+                    if running and multi:
+                        spec = self._multi_spec(session, source, running)
+                    if running and spec is None:
+                        spec = self._single_spec(session, source, running[0])
                 except pipelines.SpecError as exc:
-                    log.error("recorder %s has an invalid configuration: %s", recorder.id, exc)
+                    log.error("source %s has an invalid configuration: %s", source.id, exc)
                     continue
-                result.setdefault(source.node_id, {})[source.serial] = spec
+                if spec is not None:
+                    result.setdefault(source.node_id, {})[source.serial] = spec
+            self._wire_uat(result)
             return result
+
+    def _wire_uat(self, result: dict[int, dict[str, dict]]) -> None:
+        """978 and 1090 on one machine share one readsb: it's the only thing that turns UAT into
+        aircraft, so a 1090 receiver gains a uat_in connector to its dump978 sibling. A 978
+        receiver alone gets a net-only readsb of its own. (Two 978 sticks on one machine: only
+        the first is ingested; that's a setup nobody has.)"""
+        for node_specs in result.values():
+            uat = [s for s in node_specs.values() if s["kind"] == "adsb" and s["modulation"] == "uat"]
+            if not uat:
+                continue
+            others = [s for s in node_specs.values() if s["kind"] == "adsb" and s["modulation"] != "uat"]
+            for spec in others:
+                spec["uat_in"] = uat[0]["rtl_tcp_port"]
+            uat[0]["own_readsb"] = not others
+
+    def running_recorders(self, session, source: Source, actives: list[Recorder], bases: list[Recorder]) -> tuple[list[Recorder], bool, bool]:
+        """What an SDR runs now, whether as multi-channel, and whether a schedule has taken it over.
+
+        A schedule that takes over wins. Otherwise, on a multi-channel SDR, schedules set to add
+        join its channels; one that doesn't fit takes the SDR over instead. A single-channel SDR
+        runs its first schedule, or its base.
+        """
+        takeover, adding = schedule.split(actives)
+        if not source.multichannel:
+            first = takeover or (adding[0] if adding else None) or (bases[0] if bases else None)
+            return ([first] if first else []), False, first is not None and first.schedule_days is not None
+        if takeover is not None:
+            return [takeover], True, True
+        on, joining = {r.target_id for r in bases}, []
+        for recorder in adding:  # a target that's already a channel needn't be added again
+            if recorder.target_id not in on:
+                on.add(recorder.target_id)
+                joining.append(recorder)
+        adding = joining
+        _, left_out = self.multi_channels(session, source, bases + adding)
+        misfit = next((r for r in adding if r in left_out), None)
+        if misfit is not None:
+            return [misfit], True, True  # doesn't fit alongside the channels: it takes the SDR over
+        return bases + adding, True, False
+
+    def running_schedules(self, session, recorders: list[Recorder], local_now: datetime) -> set[int]:
+        """The ids of schedules running now, taking over or adding a channel."""
+        ids = set()
+        for source_id, (actives, bases) in schedule.resolve_sets(recorders, local_now).items():
+            source = session.get(Source, source_id)
+            if source is not None and actives:
+                running, _, _ = self.running_recorders(session, source, actives, bases)
+                ids |= {r.id for r in running if r.schedule_days is not None}
+        return ids
+
+    def _profile(self, session, source: Source, target: Target):
+        return session.scalar(select(SdrProfile).where(SdrProfile.source_id == source.id, SdrProfile.target_id == target.id))
+
+    def _single_spec(self, session, source: Source, recorder: Recorder) -> dict | None:
+        target = session.get(Target, recorder.target_id)
+        if target is None:
+            return None
+        profile = self._profile(session, source, target)
+        return pipelines.sanitize_spec({
+            "recorder_id": recorder.id, "recorder_name": recorder.name,
+            "source_id": source.id, "source_name": source.name,
+            "target_id": target.id, "target_name": target.name,
+            "kind": target.kind, "frequency_hz": target.frequency_hz,
+            "modulation": target.modulation,
+            "squelch": profile.squelch_db if profile else target.squelch_db,
+            "gain_db": profile.gain_db if profile else source.gain_db,
+            "ppm": source.ppm, "volume_db": target.volume_db or 0, "tone_filter": target.tone_filter,
+            "tone_squelch": target.tone_squelch, "level_calls": bool(target.level_calls),
+            "tone_outs": bool(target.decode_tone_outs),
+            "mdc": bool(target.decode_mdc), "ge_star": bool(target.decode_ge_star),
+            "ge_star_format": target.ge_star_format or "B",
+            "channels": target.acars_channels or [] if target.kind == "acars" else [],
+            "feeds": target.feeds or {} if target.kind in ("adsb", "ais") else {},
+            "feeder_uuid": source.feeder_uuid,
+            "rtl_tcp_port": source.rtl_tcp_port if target.kind == "rtltcp"
+                           or (target.kind == "adsb" and target.modulation == "uat") else None,
+        })
+
+    def multi_channels(self, session, source: Source, recorders: list[Recorder]) -> tuple[list[dict], list[Recorder]]:
+        """The channels that fit together, lowest recorder first, and the recorders left out."""
+        channels, left_out = [], []
+        limit = source.max_channels or pipelines.MULTI_DEFAULT_CHANNELS
+        for recorder in recorders:
+            if len(channels) >= limit:
+                left_out.append(recorder)  # the SDR's limit was lowered since
+                continue
+            target = session.get(Target, recorder.target_id)
+            if target is None or target.kind != "audio" or target.modulation not in pipelines.MULTI_MODES:
+                left_out.append(recorder)
+                continue
+            profile = self._profile(session, source, target)
+            channel = {
+                "recorder_id": recorder.id, "recorder_name": recorder.name,
+                "target_id": target.id, "target_name": target.name,
+                "frequency_hz": target.frequency_hz, "modulation": target.modulation,
+                "squelch": profile.squelch_db if profile else target.squelch_db,
+                "volume_db": target.volume_db or 0, "tone_filter": target.tone_filter,
+                "tone_squelch": target.tone_squelch, "level_calls": bool(target.level_calls),
+                "tone_outs": bool(target.decode_tone_outs),
+                "mdc": bool(target.decode_mdc), "ge_star": bool(target.decode_ge_star),
+                "ge_star_format": target.ge_star_format or "B",
+            }
+            if pipelines.multi_plan([(c["frequency_hz"], c["modulation"]) for c in channels + [channel]]) is None:
+                left_out.append(recorder)  # it was edited since, and no longer fits
+                continue
+            channels.append(channel)
+        return channels, left_out
+
+    def _multi_spec(self, session, source: Source, recorders: list[Recorder]) -> dict | None:
+        channels, left_out = self.multi_channels(session, source, recorders)
+        if left_out:
+            log.warning("[%s] %d channel(s) left out: not NFM, FM or AM, or they don't fit", source.serial, len(left_out))
+        if not channels:
+            return None
+        plan = pipelines.multi_plan([(c["frequency_hz"], c["modulation"]) for c in channels])
+        first = channels[0]
+        # One gain for the whole SDR: the source's. Profiles' squelch still applies per channel.
+        return pipelines.sanitize_spec({
+            "recorder_id": first["recorder_id"], "recorder_name": source.name,
+            "source_id": source.id, "source_name": source.name,
+            "target_id": first["target_id"], "target_name": f"{len(channels)} channels",
+            "kind": "multi", "modulation": "multi", "frequency_hz": plan["center_hz"], "rate": plan["rate"],
+            "squelch": None, "gain_db": source.gain_db, "ppm": source.ppm,
+            "feeder_uuid": source.feeder_uuid, "multi": channels,
+        })
 
     def _tuner_send(self, node_id: int, serial: str, command: dict) -> bool:
         """A command for a web tuner, wherever its SDR is plugged in."""
@@ -397,10 +621,11 @@ class Context:
         link = self.node_links.get(node_id)
         if link is None:
             return False
-        link.send({"t": "tuner", "serial": serial, "command": command})
-        return True
+        return link.send({"t": "tuner", "serial": serial, "command": command})
 
     async def restart_sdr(self, node: Node, serial: str) -> None:
+        if node.is_peer:
+            raise MeasureError("Commands aren't sent to a peer.")
         if node.is_local:
             if self.supervisor is None:
                 raise MeasureError("Radios aren't running on this server.")
@@ -413,6 +638,8 @@ class Context:
 
     def restart_service(self, node: Node) -> None:
         """Ask a node's service to stop cleanly. Under systemd (Restart=always) it starts again by itself."""
+        if node.is_peer:
+            raise MeasureError("Commands aren't sent to a peer.")
         if node.is_local:
             if self.loop is None:
                 raise MeasureError("The service isn't running its background tasks.")
@@ -421,10 +648,16 @@ class Context:
         link = self.node_links.get(node.id)
         if link is None:
             raise MeasureError("That node is offline.")
-        link.send({"t": "restart_service"})
+        message = {"t": "restart_service"}
+        if self.loop is not None:  # the admin route runs on a threadpool thread, like revoke_node's caller
+            self.loop.call_soon_threadsafe(link.send, message)
+        else:
+            link.send(message)
 
     async def measure(self, node: Node, serial: str, request: dict) -> dict:
         """Measure on the node that holds the SDR. Raises MeasureError with a user-facing reason."""
+        if node.is_peer:
+            raise MeasureError("Commands aren't sent to a peer.")
         if node.is_local:
             if self.supervisor is None:
                 raise MeasureError("Radios aren't running on this server.")
@@ -456,9 +689,20 @@ class Context:
             if op == "detect":
                 future.set_result(capabilities.clean_detected(result))
                 return
+            if op == "benchmark":
+                future.set_result(clean_benchmark(result))
+                return
+            def db(value) -> float:
+                value = float(value)
+                if not math.isfinite(value) or not pipelines.SQUELCH_DB_MIN <= value <= pipelines.SQUELCH_DB_MAX:
+                    raise ValueError("out of range")
+                return round(value, 1)
+            gain = result.get("gain_db")
             future.set_result({
-                "low": int(result["low"]), "typical": int(result["typical"]), "high": int(result["high"]),
-                "suggested": int(result["suggested"]), "moved": bool(result["moved"]),
+                "low": db(result["low"]), "typical": db(result["typical"]), "high": db(result["high"]),
+                "suggested": db(result["suggested"]), "moved": bool(result["moved"]),
+                "live": bool(result.get("live")),  # read from a running multi-channel SDR, without pausing it
+                "gain_db": round(float(gain), 1) if isinstance(gain, (int, float)) and 0 <= gain <= 60 else None,
             })
         except (AttributeError, KeyError, TypeError, ValueError):
             future.set_exception(MeasureError("The node sent an unreadable result."))
@@ -469,6 +713,23 @@ class Context:
             self.loop.call_soon_threadsafe(self.wake.set)
 
     # --- call ingest ------------------------------------------------------
+    def _adopted_peer_target(self, session, meta: dict) -> Target | None:
+        """The target this server currently has adopted onto a peer source, if any.
+
+        An adoption is an ordinary recorder on the peer's source; the peer keeps control of
+        its own SDR, so nothing is ever pushed downstream for it. What we adopt it for is
+        that incoming calls then carry our target's identity, and our uploads, keywords and
+        alerting run on them.
+        """
+        source = session.get(Source, meta.get("source_id")) if meta.get("source_id") else None
+        node = session.get(Node, source.node_id) if source else None
+        if node is None or not node.is_peer:
+            return None
+        recorders = list(session.scalars(select(Recorder).where(Recorder.source_id == source.id)))
+        actives, bases = schedule.resolve_sets(recorders, datetime.now(self.cfg.tz)).get(source.id, ([], []))
+        running, _, _ = self.running_recorders(session, source, actives, bases)
+        return session.get(Target, running[0].target_id) if running else None
+
     def store_call(self, meta: dict, audio: Path, node_name: str, move: bool = True) -> bool:
         """Persist a finished call. Returns False for a duplicate id (safe retry)."""
         call_id = meta["id"]
@@ -478,6 +739,11 @@ class Context:
         with self.db() as session:
             if session.get(Recording, call_id):
                 return False
+            adopted = self._adopted_peer_target(session, meta)
+            if adopted is not None:
+                # An adopted peer call keeps B's frequency and modulation as received, but
+                # its target identity becomes ours, so uploads, keywords and alerting attach.
+                meta = {**meta, "target_id": adopted.id, "target_name": adopted.name}
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(audio), destination) if move else shutil.copy(audio, destination)
             recording = Recording(
@@ -487,23 +753,82 @@ class Context:
                 recorder_name=meta.get("recorder_name", ""),
                 frequency_hz=meta.get("frequency_hz", 0), modulation=meta.get("modulation", ""),
                 started_at=meta["started_at"], ended_at=meta["ended_at"], duration=meta["duration"],
-                rel_path=str(relative), size_bytes=destination.stat().st_size,
+                rel_path=str(relative), size_bytes=destination.stat().st_size, tone=meta.get("tone"),
+                unit_id=clean_unit_id(meta.get("unit_id")),
             )
-            session.add(recording)
             target = session.get(Target, meta["target_id"]) if meta.get("target_id") else None
+            pages = toneouts.clean_pages(meta.get("pages"))
+            if pages:
+                # Only the target's own tone table names its pages; without one, the default table does.
+                table_id = target.tone_table_id if target else None
+                if table_id is None:
+                    table_id = session.scalar(select(ToneTable.id).where(ToneTable.is_default))
+                rows = list(session.scalars(select(ToneOut).where(ToneOut.table_id == table_id))) if table_id else []
+                recording.tone_outs = toneouts.match(pages, rows)
+            session.add(recording)
             if target is not None:
                 # The recording stays, but a feed should only get one copy of a call.
                 duplicate = self._heard_on_another_sdr(session, recording)
                 extra = {"status": "done", "last_error": DUPLICATE_UPLOAD_NOTE} if duplicate else {}
-                if target.clearcut_enabled and target.clearcut_id is not None:
+                clearcut = session.get(UploadSystem, target.clearcut_system_ref) if target.clearcut_system_ref else None
+                if target.clearcut_enabled and clearcut is not None and target.clearcut_id is not None:
                     session.add(UploadJob(recording_id=call_id, destination="clearcut", **extra))
                     if not duplicate:
-                        recording.clearcut_system = target.clearcut_system
+                        # Kept on the call, for finding its transcript even if the target changes.
+                        recording.clearcut_system = clearcut.code
                         recording.clearcut_talkgroup = target.clearcut_id
-                if target.rdio_enabled and target.rdio_system is not None and target.rdio_talkgroup is not None:
+                if target.rdio_enabled and target.rdio_system_ref is not None and target.rdio_talkgroup is not None:
                     session.add(UploadJob(recording_id=call_id, destination="rdio", **extra))
                 if target.broadcastify_enabled and target.broadcastify_system_ref is not None and target.broadcastify_slot is not None:
                     session.add(UploadJob(recording_id=call_id, destination="broadcastify", **extra))
+            session.commit()
+        return True
+
+    def ingest_data_event(self, serial: str, spec: dict, event: dict) -> bool:
+        """A decoded data message from this server's own decoder."""
+        return self.store_data_event({
+            "serial": serial, "source_id": spec.get("source_id"),
+            "source_name": spec.get("source_name", ""), "target_id": spec.get("target_id"),
+            "target_name": spec.get("target_name", ""), "recorder_name": spec.get("recorder_name", ""),
+            "frequency_hz": spec.get("frequency_hz", 0), "modulation": spec.get("modulation", ""),
+            "at": event.get("at"), "note": event.get("text", ""),
+        }, self.cfg.node_name)
+
+    def store_data_event(self, meta: dict, node_name: str) -> bool:
+        """A data-only entry in Recordings: no audio, no uploads, deduplicated while it repeats."""
+        try:
+            at = float(meta["at"])
+            note = str(meta.get("note") or "").strip()[:500]
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not note or not math.isfinite(at) or at <= 0:
+            return False
+        serial = str(meta.get("serial") or "")[:64]
+        target_id = meta.get("target_id")
+        target_id = int(target_id) if target_id is not None else None
+        key = (node_name, serial, target_id, note)
+        now = time.time()
+        with self._data_lock:
+            if now - self._data_seen.get(key, 0) < DATA_DEDUPE_SECONDS:
+                return False
+            self._data_seen[key] = now
+            if len(self._data_seen) > 2000:
+                cutoff = now - 300
+                self._data_seen = {k: t for k, t in self._data_seen.items() if t >= cutoff}
+        limit = f"data:{node_name}:{serial}:{target_id}"
+        if self.limiter.blocked(limit, DATA_LIMIT_PER_MINUTE, 60):
+            return False
+        self.limiter.hit(limit, 60)
+        with self.db() as session:
+            session.add(Recording(
+                id=str(uuid.uuid4()), node_name=node_name[:120], serial=serial,
+                source_id=meta.get("source_id"), source_name=str(meta.get("source_name") or "")[:120],
+                target_id=target_id, target_name=str(meta.get("target_name") or "")[:120],
+                recorder_name=str(meta.get("recorder_name") or "")[:120],
+                frequency_hz=int(meta.get("frequency_hz") or 0), modulation=str(meta.get("modulation") or "")[:12],
+                started_at=at, ended_at=at, duration=0.0, rel_path="", size_bytes=0,
+                data_only=True, data_note=note,
+            ))
             session.commit()
         return True
 
@@ -525,25 +850,81 @@ class Context:
         return path if path.is_relative_to(root) and path.is_file() else None
 
     # --- background loops -------------------------------------------------
+    def _load_peer_connectors(self) -> list:
+        """The sharer's end of every enabled outbound peer link. Read once at start; a
+        link's row is edited or added between restarts. A link this server issued has
+        no address of its own: the other master dials in, never us out."""
+        from .peer import PeerConnector
+        with self.db() as session:
+            rows = session.scalars(select(PeerLink).where(PeerLink.enabled.is_(True),
+                                                          PeerLink.url.is_not(None))).all()
+            return [PeerConnector(self, row) for row in rows]
+
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
         self.wake = asyncio.Event()
 
+        # Our side of each peer link we share feeds over. The engine's callbacks below
+        # fan out to them at the same points a slave taps its own Supervisor.
+        connectors = await asyncio.to_thread(self._load_peer_connectors)
+        self.peer_connectors = connectors
+        self.peer_tasks = [asyncio.create_task(connector.run(), name=f"peer-{connector.link_id}")
+                          for connector in connectors]
+        self.tasks.extend(self.peer_tasks)
+        node_id = self.local_node_id
+
         async def call_sink(meta: dict, path: Path) -> None:
+            for connector in self.peer_connectors:  # live: a restarted link list takes effect at once
+                await connector.spool_call(meta, path)  # a copy, so our own recording keeps its file
             await asyncio.to_thread(self.store_call, meta, path, self.cfg.node_name)
 
-        node_id = self.local_node_id
+        def pcm(serial, data, rate):
+            self.live.feed(self.live_key(node_id, serial), data, rate)
+            for connector in self.peer_connectors:
+                connector.on_pcm(serial, data, rate)
+
+        def tracks(kind, serial, data):
+            self.update_tracks(kind, node_id, serial, data)
+            for connector in self.peer_connectors:
+                connector.on_tracks(kind, serial, data)
+
+        def data(serial, spec, event):
+            self.ingest_data_event(serial, spec, event)
+            for connector in self.peer_connectors:
+                connector.on_data(serial, spec, event)
+
+        def status(serial, data):
+            self.set_status(node_id, serial, data)
+            for connector in self.peer_connectors:
+                connector.on_status(serial, data)
+
         self.supervisor = Supervisor(
-            self.cfg, call_sink,
-            pcm=lambda serial, data, rate: self.live.feed(self.live_key(node_id, serial), data, rate),
-            tracks=lambda kind, serial, data: self.update_tracks(kind, node_id, serial, data),
-            status=lambda serial, data: self.set_status(node_id, serial, data),
+            self.cfg, call_sink, pcm=pcm, tracks=tracks, status=status,
             enumerate_fn=self.enumerate,
             tuner_out=lambda serial, kind, data: self.tuners.from_node(node_id, serial, kind, data),
+            data_sink=data,
         )
-        for coroutine in (self._scheduler_loop, self._upload_loop, self._transcript_loop, self._retention_loop, self._email_loop,
-                          self.tuners.run):
+        for coroutine in (self._scheduler_loop, self._upload_loop, self._keepalive_loop, self._transcript_loop,
+                          self._retention_loop, self._email_loop, self.tuners.run):
             self.tasks.append(asyncio.create_task(coroutine(), name=coroutine.__name__))
+
+    async def restart_peer_links(self) -> None:
+        """A saved, added or deleted peer link takes effect now, not at the next start.
+        The fan-out callbacks read self.peer_connectors, so new links feed at once."""
+        for task in getattr(self, "peer_tasks", []):
+            task.cancel()
+        await asyncio.gather(*getattr(self, "peer_tasks", []), return_exceptions=True)
+        connectors = await asyncio.to_thread(self._load_peer_connectors)
+        self.peer_connectors = connectors
+        self.peer_tasks = [asyncio.create_task(connector.run(), name=f"peer-{connector.link_id}")
+                           for connector in connectors]
+        self.tasks.extend(self.peer_tasks)
+
+    def restart_peer_links_soon(self) -> None:
+        """From a threadpool admin route: put the restart on the loop, where tasks live."""
+        if self.loop is not None:
+            self.loop.call_soon_threadsafe(
+                lambda: self.tasks.append(asyncio.create_task(self.restart_peer_links())))
 
     async def stop(self) -> None:
         if self._coverage:
@@ -600,7 +981,122 @@ class Context:
         desired = await asyncio.to_thread(self.assignments)
         await self.supervisor.apply(desired.get(self.local_node_id, {}))
         for node_id, link in list(self.node_links.items()):
+            if getattr(link, "is_peer", False):
+                continue  # feeds only: nothing is ever pushed at a peer
             await link.send_desired(desired.get(node_id, {}))
+
+    async def _keepalive_loop(self) -> None:
+        while True:
+            try:
+                await self.run_keepalives()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("keep-alive pass failed")
+            await asyncio.sleep(keepalive.POLL_SECONDS)
+
+    async def run_keepalives(self) -> int:
+        """Send fake Broadcastify calls for enabled schedules that have been quiet long enough."""
+        now = time.time()
+        due: list[int] = []
+        with self.db() as session:
+            for schedule in session.scalars(select(KeepAliveSchedule).where(KeepAliveSchedule.enabled.is_(True))):
+                if now >= keepalive.next_due_at(session, schedule):
+                    due.append(schedule.id)
+        for schedule_id in due:
+            await self.send_keepalive(schedule_id, "auto")
+        return len(due)
+
+    def _finish_keepalive(self, schedule_id: int, trigger: str, ok: bool, detail: str, retry: int = 0) -> None:
+        with self.db() as session:
+            schedule = session.get(KeepAliveSchedule, schedule_id)
+            if schedule is None:
+                return
+            now = time.time()
+            if ok:
+                schedule.last_sent_at = now
+                schedule.last_error = ""
+                schedule.next_attempt_at = 0.0
+            else:
+                schedule.last_error = detail[:500]
+                schedule.next_attempt_at = now + retry
+            keepalive.record_fire(session, schedule_id, trigger, "sent" if ok else "failed", detail)
+            session.commit()
+
+    async def send_keepalive(self, schedule_id: int, trigger: str = "manual", client: httpx.AsyncClient | None = None) -> tuple[bool, str]:
+        """Send one schedule's fake call to Broadcastify. Never stored as a Recording or UploadJob."""
+        if schedule_id in self._keepalive_active:
+            return False, "A keep-alive is already being sent for this schedule."
+        self._keepalive_active.add(schedule_id)
+        try:
+            failure = ""
+            target_name = ""
+            with self.db() as session:
+                schedule = session.get(KeepAliveSchedule, schedule_id)
+                if schedule is None:
+                    return False, "Keep-alive schedule not found"
+                target = session.get(Target, schedule.target_id)
+                audio = keepalive.audio_path(self.cfg, schedule.audio_rel_path)
+                if target is None:
+                    failure = "The target no longer exists"
+                else:
+                    target_name = target.name
+                    if not target.broadcastify_enabled or target.broadcastify_system_ref is None or target.broadcastify_slot is None:
+                        failure = "The target isn't set to upload to Broadcastify"
+                    elif target.kind != "audio":
+                        failure = "The target isn't an audio channel"
+                    elif audio is None or not audio.is_file():
+                        failure = "The keep-alive MP3 file is missing"
+                    else:
+                        server = self.get_setting("broadcastify_server")
+                        system, key = self._upload_system(session, target.broadcastify_system_ref)
+                        if not server or system is None or not key:
+                            failure = "The Broadcastify server or system key isn't set"
+                        else:
+                            now = time.time()
+                            fake_target = SimpleNamespace(
+                                id=target.id, name=target.name, frequency_hz=target.frequency_hz,
+                                modulation=target.modulation, broadcastify_slot=target.broadcastify_slot,
+                                broadcastify_system_ref=target.broadcastify_system_ref,
+                            )
+                            fake_recording = SimpleNamespace(
+                                id=str(uuid.uuid4()), duration=schedule.audio_duration, ended_at=now,
+                                frequency_hz=target.frequency_hz, modulation=target.modulation,
+                            )
+                            system_id = system.system_id
+            if failure:
+                self._finish_keepalive(schedule_id, trigger, False, failure, keepalive.REJECTED_RETRY_SECONDS)
+                log.warning("keep-alive %s failed: %s", target_name or schedule_id, failure)
+                return False, failure
+            try:
+                if client is None:
+                    async with httpx.AsyncClient(transport=self.http_transport, timeout=uploaders.BROADCASTIFY_TIMEOUT,
+                                                 follow_redirects=False) as own:
+                        note = await uploaders.send_broadcastify(
+                            self.cfg, own, server, system_id, key, fake_recording, fake_target, audio)
+                else:
+                    note = await uploaders.send_broadcastify(
+                        self.cfg, client, server, system_id, key, fake_recording, fake_target, audio)
+            except uploaders.UploadRejected as exc:
+                detail = str(exc) or "Broadcastify rejected the call"
+                self._finish_keepalive(schedule_id, trigger, False, detail, keepalive.REJECTED_RETRY_SECONDS)
+                log.warning("keep-alive %s rejected: %s", target_name, detail)
+                return False, detail
+            except (uploaders.UploadError, httpx.HTTPError, OSError) as exc:
+                detail = str(exc) or type(exc).__name__
+                self._finish_keepalive(schedule_id, trigger, False, detail, keepalive.TRANSIENT_RETRY_SECONDS)
+                log.warning("keep-alive %s failed: %s", target_name, detail)
+                return False, detail
+            except Exception as exc:
+                log.exception("keep-alive %s hit an unexpected error", target_name or schedule_id)
+                detail = f"Unexpected error: {type(exc).__name__}"
+                self._finish_keepalive(schedule_id, trigger, False, detail, keepalive.TRANSIENT_RETRY_SECONDS)
+                return False, detail
+            detail = note or "Sent to Broadcastify"
+            self._finish_keepalive(schedule_id, trigger, True, detail)
+            return True, detail
+        finally:
+            self._keepalive_active.discard(schedule_id)
 
     async def _upload_loop(self) -> None:
         """One lane per destination, so a slow or hung service holds up only its own uploads.
@@ -659,10 +1155,17 @@ class Context:
         if job.attempts >= UPLOAD_MAX_ATTEMPTS:
             job.status, job.failed_at = "failed", time.time()
         elif job.destination == "broadcastify":
-            # Broadcastify refuses calls that arrive late: 64 seconds was already too long.
+            # Broadcastify refuses calls that arrive late, so retry before its 15 second window closes.
             job.next_attempt_at = time.time() + BROADCASTIFY_RETRY_SECONDS
         else:
             job.next_attempt_at = time.time() + min(30 * 2 ** job.attempts, 3600)
+
+    def _upload_system(self, session, ref: int | None) -> tuple[UploadSystem | None, str]:
+        """A target's system and its key, or (None, "") when it's gone or has no key."""
+        system = session.get(UploadSystem, ref) if ref is not None else None
+        if system is None or not system.api_key_sealed:
+            return system, ""
+        return system, self.secrets.open(system.api_key_sealed)
 
     async def _attempt_upload(self, session, client: httpx.AsyncClient, job: UploadJob) -> None:
         recording = session.get(Recording, job.recording_id)
@@ -675,21 +1178,23 @@ class Context:
         try:
             server = self.get_setting(f"{job.destination}_server")
             if job.destination == "broadcastify":
-                late = time.time() - (recording.ended_at - recording.duration)
+                late = time.time() - recording.ended_at
                 if late > BROADCASTIFY_LATE_SECONDS:
                     raise uploaders.UploadRejected(
-                        f"Too late for Broadcastify: {late:.0f} seconds after the call started, and it only takes calls within about a minute. Not sent.")
-                system = session.get(BroadcastifySystem, target.broadcastify_system_ref)
-                key = self.secrets.open(system.api_key_sealed) if system else ""
+                        f"Too late for Broadcastify: {late:.0f} seconds after the call ended, and it only takes calls within 15 seconds. Not sent.")
+                system, key = self._upload_system(session, target.broadcastify_system_ref)
                 if not server or not key:
                     raise uploaders.UploadError("broadcastify server or system is not configured")
+                session.commit()  # release the pool connection while the network upload runs
                 note = await uploaders.send_broadcastify(self.cfg, client, server, system.system_id, key, recording, target, audio)
             else:
-                key = self.get_secret(f"{job.destination}_api_key")
+                ref = target.rdio_system_ref if job.destination == "rdio" else target.clearcut_system_ref
+                system, key = self._upload_system(session, ref)
                 if not server or not key:
-                    raise uploaders.UploadError(f"{job.destination} server or key is not configured")
+                    raise uploaders.UploadError(f"{job.destination} server or system is not configured")
+                session.commit()  # release the pool connection while the upload or conversion runs
                 if job.destination == "rdio":
-                    await uploaders.send_rdio(client, server, key, recording, target, audio)
+                    await uploaders.send_rdio(client, server, key, system.system_id, recording, target, audio)
                 else:
                     await uploaders.send_clearcut(self.cfg, client, server, key, recording, target, audio)
         except uploaders.UploadRejected as exc:
@@ -701,6 +1206,7 @@ class Context:
             log.warning("upload %s to %s failed: %s", job.recording_id, job.destination, job.last_error)
         else:
             job.status, job.last_error = "done", note
+            job.completed_at = time.time()
 
     async def _transcript_loop(self) -> None:
         async with httpx.AsyncClient(timeout=uploaders.UPLOAD_TIMEOUT, follow_redirects=False) as client:
@@ -730,6 +1236,7 @@ class Context:
             groups: dict[tuple[str, int], list[Recording]] = {}
             for recording in waiting:
                 groups.setdefault((recording.clearcut_system, recording.clearcut_talkgroup), []).append(recording)
+            session.commit()  # release the pool connection before waiting on ClearCut
             for (system, talkgroup), recordings in list(groups.items())[:TRANSCRIPT_MAX_LOOKUPS]:
                 try:
                     calls = await uploaders.clearcut_calls(client, server, system, talkgroup)
@@ -825,7 +1332,7 @@ class Context:
         kept, events = [], []
         with self.db() as session:
             recorders = list(session.scalars(select(Recorder)))
-            winners = {r.id for r in schedule.resolve(recorders, local_now).values()}
+            winners = self.running_schedules(session, recorders, local_now)
             for rec in recorders:
                 if rec.schedule_days is None:
                     continue
@@ -847,12 +1354,28 @@ class Context:
         source, target = session.get(Source, rec.source_id), session.get(Target, rec.target_id)
         if source is None or target is None:
             return None
-        base = next((r for r in session.scalars(select(Recorder).where(Recorder.source_id == rec.source_id))
-                     if r.schedule_days is None), None)
-        if base is not None and base.locked:
+        bases = [r for r in session.scalars(select(Recorder).where(Recorder.source_id == rec.source_id).order_by(Recorder.id))
+                 if r.schedule_days is None]
+        base = bases[0] if bases else None
+        if any(r.locked for r in bases):
             events.append(("schedule.keep_skipped", rec.name, {"reason": "the assignment is locked"}))
             return None
         label = f"{source.name}: {target.name}"
+        if source.multichannel:
+            # Kept as one more channel, if it can be: a multi-channel SDR's other channels stay.
+            if any(r.target_id == target.id for r in bases):
+                return None
+            current = [session.get(Target, r.target_id) for r in bases]
+            pairs = [(t.frequency_hz, t.modulation) for t in current if t is not None] + [(target.frequency_hz, target.modulation)]
+            problem = ("it isn't an NFM, FM or AM target" if target.kind != "audio" or target.modulation not in pipelines.MULTI_MODES
+                       else pipelines.multi_problem(pairs, source.max_channels or pipelines.MULTI_DEFAULT_CHANNELS))
+            if problem:
+                events.append(("schedule.keep_skipped", rec.name, {"reason": problem}))
+                return None
+            session.add(Recorder(name=label, source_id=source.id, target_id=target.id,
+                                 assigned_by=f"schedule: {rec.name}"[:254], assigned_at=time.time()))
+            events.append(("schedule.kept", rec.name, {"source": source.name, "target": target.name, "as": "channel"}))
+            return label
         if base is None:
             session.add(Recorder(name=label, source_id=source.id, target_id=target.id,
                                  assigned_by=f"schedule: {rec.name}"[:254], assigned_at=time.time()))

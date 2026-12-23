@@ -62,7 +62,7 @@ def cmd_create_admin(cfg, email: str | None) -> int:
     from sqlalchemy import select
 
     from . import security
-    from .context import Context
+    from .context import Context, setup_audit_file
     from .models import User
     if cfg.role != "master":
         print("create-admin only applies to a master", file=sys.stderr)
@@ -77,6 +77,7 @@ def cmd_create_admin(cfg, email: str | None) -> int:
         print(problem, file=sys.stderr)
         return 1
     ctx = Context(cfg)
+    setup_audit_file(cfg)
     with ctx.db() as session:
         user = session.scalar(select(User).where(User.email == email))
         if user is None:
@@ -139,9 +140,9 @@ def cmd_measure(cfg, serial: str, mhz: float, mode: str, gain: float | None, ppm
         print("No samples read. If this SDR has a target, clear it or stop the service first.", file=sys.stderr)
         print(detail[-1] if detail else "rtl_fm gave no error.", file=sys.stderr)
         return 1
-    summary = pipelines.measure_summary(levels)
-    print(f"Level: lowest {summary['low']}, typical {summary['typical']}, highest {summary['high']}")
-    print(f"Suggested squelch: {summary['suggested']}")
+    summary = pipelines.measure_summary(levels, rate)
+    print(f"Noise: lowest {summary['low']:g} dB, typical {summary['typical']:g} dB, highest {summary['high']:g} dB")
+    print(f"Suggested squelch: {summary['suggested']:g} dB")
     if summary["moved"]:
         print("The level moved a lot, so something may have transmitted. Measure again if this looks wrong.")
     print("This is only valid for this frequency, mode and gain, and with this antenna.")

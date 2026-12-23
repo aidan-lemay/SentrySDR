@@ -1,15 +1,21 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import L from 'leaflet';
   import { api } from '../lib.js';
 
-  let { user } = $props();
+  let { user, route = '' } = $props();
+  const routeParams = (text) => new URLSearchParams(text.split('?')[1] ?? '');
+  const routeKind = $derived(['adsb', 'ais'].includes(routeParams(route).get('kind')) ? routeParams(route).get('kind') : '');
+  const routeSelect = $derived(routeParams(route).get('select') ?? '');
   let kind = $state('adsb');
   let items = $state([]);
   let receivers = $state([]);
   let showTrails = $state(true);
   let showCoverage = $state(true);
   let error = $state('');
+  let loaded = $state(false);
+  let pendingSelect = $state('');
+  let selectNotice = $state('');
   let host;
   let map;
   let receiverLayer;
@@ -24,23 +30,75 @@
     ? (item.flight?.trim() || item.hex)
     : (item.shipname?.trim() || item.mmsi);
 
+  // Where to read about a registration: the FAA's registry for a US N-number, which its search box
+  // takes without the N, and FlightAware for any country, which takes it without the hyphen.
+  const US_REGISTRATION = /^N[1-9][0-9A-Z]{0,4}$/;
+  function registryLinks(registration) {
+    const reg = String(registration).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    if (!reg) return [];
+    const flightaware = ['FlightAware', `https://www.flightaware.com/resources/registration/${encodeURIComponent(reg.replace(/-/g, ''))}`];
+    return US_REGISTRATION.test(reg)
+      ? [['FAA registry', `https://registry.faa.gov/AircraftInquiry/Search/NNumberResult?nNumberTxt=${encodeURIComponent(reg.slice(1))}`], flightaware]
+      : [flightaware];
+  }
+
+  function outLink(text, href, title) {
+    const link = document.createElement('a');
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';  // the other site isn't told this page's address
+    link.textContent = text;
+    if (title) link.title = title;
+    return link;
+  }
+
+  function bold(text) {
+    const element = document.createElement('strong');
+    element.textContent = text;
+    return element;
+  }
+
   // Remote data is only ever placed with textContent, never parsed as HTML.
   function popup(item) {
     const node = document.createElement('div');
+    const detail = (name, value) => ({ name, value });
     const lines = kind === 'adsb'
-      ? [label(item), item.registration ? `Registration ${item.registration}` : null, `Hex ${item.hex}`, item.alt_baro != null ? `Altitude ${item.alt_baro} ft` : null, item.gs != null ? `Speed ${Math.round(item.gs)} kt` : null]
-      : [label(item), `MMSI ${item.mmsi}`, item.speed != null ? `Speed ${item.speed} kt` : null, item.destination ? `To ${item.destination}` : null];
-    if (item.emergency) lines.unshift(`EMERGENCY: ${item.emergency}`);
+      ? [label(item), item.registration ? { registration: item.registration } : null, detail('Hex', item.hex),
+         item.band ? detail('Band', `${item.band} MHz${item.band === '978' ? ' UAT' : ' ADS-B'}`) : null,
+         item.alt_baro != null ? detail('Altitude', `${item.alt_baro} ft`) : null,
+         item.gs != null ? detail('Speed', `${Math.round(item.gs)} kt`) : null]
+      : [label(item), detail('MMSI', item.mmsi), item.speed != null ? detail('Speed', `${item.speed} kt`) : null,
+         item.destination ? detail('Destination', item.destination) : null];
+    if (item.emergency) lines.unshift({ emergency: item.emergency });
+    if (item.receiver) lines.push(detail('Source', item.receiver));
     for (const line of lines.filter(Boolean)) {
       const row = document.createElement('div');
-      row.textContent = String(line);
+      if (line.registration) {
+        // The registration opens its record; FlightAware is offered too, beside the FAA.
+        const [first, ...more] = registryLinks(line.registration);
+        row.append(bold('Registration:'), ' ');
+        row.append(first ? outLink(line.registration, first[1], `Look it up on ${first[0]}`) : line.registration);
+        for (const [name, href] of more) row.append(' (', outLink(name, href), ')');
+      } else if (line.emergency) {
+        row.append(bold('EMERGENCY:'), ` ${line.emergency}`);
+      } else if (line.name) {
+        row.append(bold(`${line.name}:`), ` ${line.value}`);
+      } else {
+        row.textContent = String(line);
+      }
       node.append(row);
     }
-    if (kind === 'adsb' && item.acars_count) {
-      const link = document.createElement('a');
-      link.href = `#/messages?tail=${encodeURIComponent(item.acars_tail)}`;
-      link.textContent = `${item.acars_count} ACARS message${item.acars_count === 1 ? '' : 's'} in the last hour`;
-      node.append(link);
+    if (kind === 'adsb') {
+      const tail = item.acars_tail || item.registration || '';
+      const flight = String(item.flight || '').trim();
+      if (tail || flight) {
+        const link = document.createElement('a');
+        link.href = tail ? `#/messages?tail=${encodeURIComponent(tail)}` : `#/messages?search=${encodeURIComponent(flight)}`;
+        link.textContent = item.acars_count
+          ? `${item.acars_count} ACARS message${item.acars_count === 1 ? '' : 's'} in the last hour`
+          : 'Show ACARS messages';
+        node.append(link);
+      }
     }
     return node;
   }
@@ -103,18 +161,37 @@
     if (item.emergency) marker.bringToFront();
   }
 
+  function applySelection() {
+    if (!pendingSelect || !map) return;
+    const item = located.find((entry) => keyOf(entry) === pendingSelect);
+    if (!item) {
+      if (loaded) selectNotice = kind === 'adsb' ? 'That aircraft is no longer being tracked.' : 'That ship is no longer being tracked.';
+      return;
+    }
+    const marker = markers.get(pendingSelect);
+    if (!marker) return;
+    pendingSelect = '';
+    selectNotice = '';
+    map.setView([item.lat, item.lon], Math.max(map.getZoom(), 9));
+    marker.openPopup();
+  }
+
   function draw() {
     if (!markerLayer) return;
-    const hue = getComputedStyle(document.documentElement).getPropertyValue('--viz').trim() || '#2a78d6';
+    const style = getComputedStyle(document.documentElement);
+    const hue = style.getPropertyValue('--viz').trim() || '#2a78d6';
+    const uat = style.getPropertyValue('--green').trim() || '#0a6200';
     drawReceivers(hue);
     trailLayer.clearLayers();
     const here = new Set();
     for (const item of located) {
+      // 978 targets are green; everything on 1090 stays the one map blue.
+      const color = kind === 'adsb' && item.band === '978' ? uat : hue;
       if (kind === 'adsb' && showTrails && item.trail?.length > 1) {
-        L.polyline(item.trail, { color: hue, weight: 2, opacity: 0.6, interactive: false }).addTo(trailLayer);
+        L.polyline(item.trail, { color, weight: 2, opacity: 0.6, interactive: false }).addTo(trailLayer);
       }
       here.add(keyOf(item));
-      place(item, hue);
+      place(item, color);
     }
     for (const [key, marker] of markers) {
       if (!here.has(key)) {
@@ -126,6 +203,7 @@
       map.fitBounds(L.latLngBounds(located.map((i) => [i.lat, i.lon])), { maxZoom: 10, padding: [30, 30] });
       fitted = true;
     }
+    applySelection();
   }
 
   let generation = 0;
@@ -137,6 +215,7 @@
       items = reply.items;
       receivers = reply.receivers ?? [];
       error = '';
+      loaded = true;
       draw();
     } catch (failure) {
       error = failure.message;
@@ -147,13 +226,33 @@
     kind = next;
     fitted = false;
     items = [];
+    loaded = false;
+    pendingSelect = '';
+    selectNotice = '';
+    if (!markerLayer) return;
     markerLayer.clearLayers();
     markers.clear();
     draw();
     refresh();
   }
 
+  let routeKey = '';
+  $effect(() => {
+    const key = `${routeKind}|${routeSelect}`;
+    if (key === routeKey) return;
+    routeKey = key;
+    untrack(() => {
+      if (routeKind && routeKind !== kind) choose(routeKind);
+      pendingSelect = routeSelect;
+      selectNotice = '';
+      if (markerLayer) draw();
+    });
+  });
+
   onMount(() => {
+    const initial = routeParams(route);
+    kind = initial.get('kind') === 'ais' ? 'ais' : 'adsb';
+    pendingSelect = initial.get('select') ?? '';
     map = L.map(host, { worldCopyJump: true }).setView([39.5, -98.35], 4);
     L.tileLayer(user.map_tile_url, {
       maxZoom: 18,
@@ -164,16 +263,24 @@
     trailLayer = L.layerGroup().addTo(map);
     markerLayer = L.layerGroup().addTo(map);
     refresh();
-    const timer = setInterval(refresh, 3000);
+    const timer = setInterval(() => {
+      if (!document.hidden) refresh();
+    }, 3000);
+    const onVisible = () => {
+      if (!document.hidden) refresh();
+    };
+    addEventListener('visibilitychange', onVisible);
     return () => {
       clearInterval(timer);
+      removeEventListener('visibilitychange', onVisible);
       map.remove();
     };
   });
 </script>
 
-<h1>Maps</h1>
-{#if error}<div class="err" role="alert">{error}</div>{/if}
+ <h1>Maps</h1>
+ {#if error}<div class="err" role="alert">{error}</div>{/if}
+ {#if selectNotice}<div class="err" role="status">{selectNotice}</div>{/if}
 {#if inEmergency.length}
   <div class="err" role="status">
     {#each inEmergency as item (kind === 'adsb' ? item.hex : item.mmsi)}
@@ -190,6 +297,10 @@
 <div class="flags">
   {#if kind === 'adsb'}<label class="tick small"><input type="checkbox" bind:checked={showTrails} onchange={draw} /> Trails</label>{/if}
   {#if kind === 'adsb'}<label class="tick small"><input type="checkbox" bind:checked={showCoverage} onchange={draw} /> Coverage</label>{/if}
+  {#if kind === 'adsb'}
+    <span class="small"><span class="band-dot" style:background="var(--viz)"></span>1090</span>
+    <span class="small"><span class="band-dot" style:background="var(--green)"></span>978</span>
+  {/if}
 </div>
 <div class="box">
   <div class="map" bind:this={host}></div>
@@ -197,5 +308,5 @@
 <p class="small">
   {located.length} {kind === 'adsb' ? 'aircraft' : 'ships'} with a position{items.length !== located.length ? `, ${items.length - located.length} without` : ''}.
   {#if !items.length}Assign an {kind === 'adsb' ? 'ADS-B' : 'AIS'} target to a source to see traffic here.{/if}
-  {#if receivers.length}Squares are receivers{kind === 'adsb' ? ', and each outline is how far one has heard aircraft' : ''}.{:else if user.role === 'admin'}Give an SDR a location under Admin &gt; SDR sources to show it here.{/if}
+  {#if receivers.length}Squares are receivers{kind === 'adsb' ? '; outlines show their range' : ''}.{/if}
 </p>

@@ -66,19 +66,57 @@ build_dsd() {
 }
 
 build_acarsdec() {
-  # JSON output needs cJSON (libcjson-dev on Debian/Raspberry Pi OS).
-  if ! pkg-config --exists libcjson; then
-    echo "acarsdec needs cJSON: install your distro's package (libcjson-dev on Debian/Raspberry Pi OS)" >&2
-    return 1
-  fi &&
+  # The app runs acarsdec with --rtlsdr and JSON output, so those are the only inputs
+  # and outputs that matter. cJSON and librtlsdr come from the distro (libcjson-dev and
+  # librtlsdr-dev on Debian/Raspberry Pi OS). Everything else is disabled: auto-detecting
+  # a partial libacars, paho-mqtt, SoapySDR, airspy or SDRplay install makes this build
+  # fail on machines that only have the runtime package or an old header.
+  for package in libcjson librtlsdr; do
+    if ! pkg-config --exists "$package"; then
+      echo "acarsdec needs $package: install your distro's package (libcjson-dev and librtlsdr-dev on Debian/Raspberry Pi OS)" >&2
+      return 1
+    fi
+  done &&
   fetch acarsdec https://github.com/f00b4r0/acarsdec.git &&
-  cmake -S "$SRC/acarsdec" -B "$SRC/acarsdec/build" -DCMAKE_BUILD_TYPE=Release &&
+  cmake -S "$SRC/acarsdec" -B "$SRC/acarsdec/build" -DCMAKE_BUILD_TYPE=Release \
+        -DRTLSDR=ON -DCJSON=ON -DSOAPYSDR=OFF -DAIRSPY=OFF -DSDRPLAY=OFF \
+        -DSNDFILE=OFF -DALSA=OFF -DLIBACARS=OFF -DMQTT=OFF &&
   cmake --build "$SRC/acarsdec/build" -j"$JOBS" &&
   install -m755 "$SRC/acarsdec/build/acarsdec" "$PREFIX/bin/acarsdec"
 }
 
+build_uat() {
+  # dump978-fa talks to the stick through SoapySDR, so that comes first (and its rtlsdr module).
+  # Its C++ needs Boost's headers (asio, optional) and libraries (program-options, regex,
+  # filesystem): libboost-dev and friends on Debian/Raspberry Pi OS, and librtlsdr-dev as
+  # readsb already does. Compiling and linking a minimal program is the whole gate.
+  if ! printf '%s\n' \
+      '#include <boost/asio.hpp>' \
+      '#include <boost/optional.hpp>' \
+      '#include <boost/program_options.hpp>' \
+      '#include <boost/regex.hpp>' \
+      '#include <boost/filesystem.hpp>' \
+      'int main() {}' |
+      g++ -x c++ - -lboost_program_options -lboost_regex -lboost_filesystem -o /dev/null 2>/dev/null; then
+    echo "dump978-fa needs Boost: install your distro's packages (libboost-dev libboost-program-options-dev libboost-regex-dev libboost-filesystem-dev on Debian/Raspberry Pi OS)" >&2
+    return 1
+  fi &&
+  fetch SoapySDR https://github.com/pothosware/SoapySDR.git &&
+  cmake -S "$SRC/SoapySDR" -B "$SRC/SoapySDR/build" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" &&
+  cmake --build "$SRC/SoapySDR/build" -j"$JOBS" --target install &&
+  fetch SoapyRTLSDR https://github.com/pothosware/SoapyRTLSDR.git &&
+  cmake -S "$SRC/SoapyRTLSDR" -B "$SRC/SoapyRTLSDR/build" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" &&
+  cmake --build "$SRC/SoapyRTLSDR/build" -j"$JOBS" --target install &&
+  fetch dump978 https://github.com/flightaware/dump978.git &&
+  make -C "$SRC/dump978" -j"$JOBS" dump978-fa \
+       CXXFLAGS="-std=c++11 -O2 -Ilibs -I$PREFIX/include" LDFLAGS="-L$PREFIX/lib" &&
+  install -m755 "$SRC/dump978/dump978-fa" "$PREFIX/bin/dump978-fa"
+}
+
 status=0
-for name in readsb ais tar1090 dsd acarsdec; do
+for name in readsb ais tar1090 dsd acarsdec uat; do
   echo "=== building $name ==="
   if ( "build_$name" ); then
     RESULT[$name]=ok
@@ -89,7 +127,7 @@ for name in readsb ais tar1090 dsd acarsdec; do
 done
 
 echo "=== summary ==="
-for name in readsb ais tar1090 dsd acarsdec; do
+for name in readsb ais tar1090 dsd acarsdec uat; do
   printf '%-8s %s\n' "$name" "${RESULT[$name]}"
 done
 exit "$status"

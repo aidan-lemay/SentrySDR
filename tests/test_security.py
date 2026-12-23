@@ -12,8 +12,9 @@ from sqlalchemy import select
 
 from sentrysdr.config import Config, ConfigError, validate
 from sentrysdr.context import Context
-from sentrysdr.models import AuditLog, User, UserSession
-from sentrysdr.security import client_ip
+from sentrysdr.models import AuditLog, UploadSystem, User, UserSession
+from sentrysdr import security
+from sentrysdr.security import RateLimiter, client_ip
 from sentrysdr.web import create_app
 
 from .conftest import ADMIN_EMAIL, HEADERS, PASSWORD, add_user, client_for, make_config
@@ -238,6 +239,36 @@ def test_login_locks_after_repeated_failures(app, admin):
     assert client.post("/api/auth/login", json=good).status_code == 429
 
 
+def test_login_429_writes_no_audit_rows(ctx, app, admin):
+    client = client_for(app)
+    bad = {"email": ADMIN_EMAIL, "password": "wrong-wrong-wrong"}
+    for _ in range(8):
+        client.post("/api/auth/login", json=bad)
+    with ctx.db() as session:
+        assert session.query(AuditLog).filter_by(action="login.rate_limited").count() == 0
+        failed_before = session.query(AuditLog).filter_by(action="login.failed").count()
+    # Once blocked, retries must not touch the single-writer database at all.
+    for _ in range(5):
+        client.post("/api/auth/login", json=bad)
+    with ctx.db() as session:
+        assert session.query(AuditLog).filter_by(action="login.failed").count() == failed_before
+
+
+def test_rate_limiter_sweeps_expired_keys(monkeypatch):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(security.time, "monotonic", lambda: clock["now"])
+    limiter = RateLimiter()
+    limiter.hit("expired", 60.0)
+    clock["now"] += 7200.0
+    limiter.hit("fresh", 7200.0)
+    # A flood of unique keys is bounded: once the threshold is crossed, stale keys are dropped.
+    for i in range(limiter.SWEEP_THRESHOLD):
+        limiter.hit(f"flood{i}", 60.0)
+    assert "fresh" in limiter._hits
+    assert "expired" not in limiter._hits
+    assert f"flood{limiter.SWEEP_THRESHOLD - 1}" in limiter._hits
+
+
 def test_passwords_stored_as_argon2id(ctx, admin):
     with ctx.db() as session:
         assert session.query(User).filter_by(email=ADMIN_EMAIL).one().password_hash.startswith("$argon2id$")
@@ -363,10 +394,12 @@ def test_audit_search_treats_wildcards_literally(admin):
 
 
 def test_api_keys_are_write_only_and_encrypted(ctx, admin):
-    body = admin.patch("/api/admin/settings", json={"rdio_api_key": "super-secret-key"}).json()
-    assert "super-secret-key" not in str(body) and body["rdio_api_key_set"] is True
-    assert "super-secret-key" not in ctx.get_setting("rdio_api_key")
-    assert ctx.get_secret("rdio_api_key") == "super-secret-key"
+    body = admin.post("/api/admin/upload-systems", json={"service": "rdio", "name": "R", "system_id": 3, "api_key": "super-secret-key"}).json()
+    assert "super-secret-key" not in str(body) and body["key_set"] is True
+    assert "super-secret-key" not in admin.get("/api/admin/upload-systems").text
+    with ctx.db() as session:
+        sealed = session.get(UploadSystem, body["id"]).api_key_sealed
+    assert "super-secret-key" not in sealed and ctx.secrets.open(sealed) == "super-secret-key"
 
 
 def test_non_http_upload_url_refused(admin):
@@ -569,8 +602,9 @@ def test_lists_keep_private_details_from_listeners(ctx, admin, listener):
     made = admin.post("/api/targets", json={
         "name": "Ships", "kind": "ais", "modulation": "ais", "frequency_hz": 162_000_000,
         "feeds": {"udp": [{"service": "marinetraffic", "host": "5.9.207.224", "port": 10000}]}}).json()
+    rdio = admin.post("/api/admin/upload-systems", json={"service": "rdio", "name": "R", "system_id": 11, "api_key": "k"}).json()["id"]
     admin.post("/api/targets", json={"name": "Fire", "frequency_hz": 154_430_000, "rdio_enabled": True,
-                                     "rdio_system": 11, "rdio_talkgroup": 5}).raise_for_status()
+                                     "rdio_system_ref": rdio, "rdio_talkgroup": 5}).raise_for_status()
     admin.post("/api/sources/1/assign", json={"target_id": made["id"]}).raise_for_status()
     for target in listener.get("/api/targets").json():
         assert target["feeds"] is None and target["rdio_talkgroup"] is None

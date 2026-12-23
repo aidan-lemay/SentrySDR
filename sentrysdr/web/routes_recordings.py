@@ -11,9 +11,9 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, cast, func, or_, select
 
-from .. import keywords, uploaders
+from .. import keywords, toneouts, uploaders
 from ..models import Recording, UploadJob, User
 from .deps import ctx_of, current_user, get_db, ip_of, require
 from .routes_alerts import important_condition, user_words
@@ -36,7 +36,9 @@ def _view(recording: Recording, uploads: list[UploadJob] | None = None, words: l
         "modulation": recording.modulation, "started_at": recording.started_at,
         "ended_at": recording.ended_at, "duration": recording.duration,
         "size_bytes": recording.size_bytes, "protected": recording.protected,
-        "transcript": recording.transcript,
+        "transcript": recording.transcript, "tone": recording.tone, "unit_id": recording.unit_id,
+        "tone_outs": [{**page, "label": toneouts.describe(page)} for page in recording.tone_outs or []],
+        "data_only": bool(recording.data_only), "data_note": recording.data_note,
         "clearcut_system": recording.clearcut_system,
         "uploads": [{"destination": u.destination, "status": u.status, "detail": u.last_error} for u in uploads or []],
     }
@@ -48,6 +50,9 @@ def list_recordings(
     source_id: int | None = None, target_id: int | None = None,
     start: float | None = None, end: float | None = None, protected: bool | None = None,
     targets: str | None = Query(default=None, max_length=600, pattern=r"^\d+(,\d+){0,49}$"),
+    tone: str | None = Query(default=None, max_length=16),
+    tone_out: int | None = None,  # a page from the Tone-outs table, matched inside the stored JSON
+    data_only: bool | None = None,  # None: both; False: voice calls only, as Scanner asks
     ended_after: float | None = None,  # for players: calls finished since then, oldest first
     important: bool = False,  # marked important, or matching this user's keywords
     call: str | None = Query(default=None, max_length=36, pattern=r"^[0-9a-f-]{36}$"),  # one call, as linked from an alert email
@@ -64,6 +69,7 @@ def list_recordings(
         conditions.append(or_(
             Recording.target_name.like(pattern, escape="\\"), Recording.source_name.like(pattern, escape="\\"),
             Recording.recorder_name.like(pattern, escape="\\"), Recording.transcript.like(pattern, escape="\\"),
+            Recording.data_note.like(pattern, escape="\\"), Recording.unit_id.like(pattern, escape="\\"),
         ))
     if call:
         conditions.append(Recording.id == call)
@@ -79,6 +85,18 @@ def list_recordings(
         conditions.append(Recording.protected.is_(protected))
     if targets:
         conditions.append(Recording.target_id.in_([int(t) for t in targets.split(",")]))
+    if tone:
+        conditions.append(Recording.tone == tone)
+    if tone_out is not None:
+        # tone_outs is JSON stored as text, so match the page's id. The comma or brace
+        # after it keeps 3 from matching inside 13.
+        conditions.append(or_(
+            cast(Recording.tone_outs, String).like(f'%"id": {tone_out},%'),
+            cast(Recording.tone_outs, String).like(f'%"id": {tone_out}}}%'),
+        ))
+    if data_only is not None:
+        conditions.append(Recording.data_only.is_(True) if data_only else or_(
+            Recording.data_only.is_(False), Recording.data_only.is_(None)))
     if ended_after is not None:
         conditions.append(Recording.ended_at > ended_after)
     if ended_after is not None:
@@ -112,7 +130,10 @@ def _file(request: Request, recording: Recording):
 
 @router.get("/{recording_id}/audio")
 def play(recording_id: str, request: Request, _user: User = Depends(require("listen_recordings")), db=Depends(get_db)):
-    return FileResponse(_file(request, _get(db, recording_id)), media_type="audio/mpeg",
+    recording = _get(db, recording_id)
+    path = _file(request, recording)
+    db.close()  # don't hold a pool connection while a browser streams the file
+    return FileResponse(path, media_type="audio/mpeg",
                         headers={"Cache-Control": "private, max-age=3600"})
 
 
@@ -120,8 +141,10 @@ def play(recording_id: str, request: Request, _user: User = Depends(require("lis
 def download(recording_id: str, request: Request, user: User = Depends(require("download")), db=Depends(get_db)):
     recording = _get(db, recording_id)
     path = _file(request, recording)
+    filename = f"sentrysdr-{recording.id}.mp3"
     ctx_of(request).audit("recording.downloaded", user=user, ip=ip_of(request), target=recording.id)
-    return FileResponse(path, media_type="audio/mpeg", filename=f"sentrysdr-{recording.id}.mp3")
+    db.close()  # the file send can take a while; free the connection first
+    return FileResponse(path, media_type="audio/mpeg", filename=filename)
 
 
 class ProtectBody(BaseModel):
@@ -154,6 +177,7 @@ async def transcribe(recording_id: str, request: Request, user: User = Depends(r
     if ctx.limiter.blocked(key, TRANSCRIBE_LIMIT, TRANSCRIBE_WINDOW):
         raise HTTPException(429, "Too many transcript requests. Try again later.")
     ctx.limiter.hit(key, TRANSCRIBE_WINDOW)
+    db.commit()  # don't hold a pool connection through ClearCut's replies
     try:
         async with httpx.AsyncClient(transport=ctx.http_transport, follow_redirects=False) as client:
             call_id = recording.clearcut_call_id
@@ -164,6 +188,7 @@ async def transcribe(recording_id: str, request: Request, user: User = Depends(r
                     raise HTTPException(409, "ClearCut isn't listing this call yet. Try again shortly.")
                 call_id = str(match["id"])[:64]
                 recording.clearcut_call_id = call_id
+                db.commit()
             call = await uploaders.clearcut_transcribe(client, server, call_id)
     except (uploaders.UploadError, httpx.HTTPError) as exc:
         raise HTTPException(502, "ClearCut couldn't transcribe this call right now") from exc

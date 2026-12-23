@@ -19,13 +19,15 @@ from ..models import BookmarkFolder, Node, Source, User, UserBookmark
 from ..pipelines import FREQ_MAX_HZ, FREQ_MIN_HZ
 from ..security import client_ip, origin_permitted
 from ..tuner_hub import TunerError
-from .deps import _current_session, ctx_of, current_user, effective_permissions, get_db
+from .deps import COOKIE_NAME, _current_session, ctx_of, current_user, effective_permissions, get_db
 
 log = logging.getLogger("sentrysdr.tuner")
 router = APIRouter(prefix="/api")
 
 MAX_MESSAGE = 4096
 RECHECK_SECONDS = 15  # how often an open tuner checks its viewer may still use it
+WS_ATTEMPTS_LIMIT = 30  # failed tuner websocket attempts per IP per window, since each costs a DB read
+WS_ATTEMPTS_WINDOW = 60
 
 
 def tuner_user(user: User = Depends(current_user)) -> User:
@@ -36,12 +38,12 @@ def tuner_user(user: User = Depends(current_user)) -> User:
 
 
 def _tuner_sources(ctx, db) -> list[tuple[Source, Node]]:
-    """SDRs assigned a tuner target right now."""
+    """SDRs a tuner can open now: tuner targets, and recording multi-channel SDRs, view-only."""
     assigned = ctx.assignments()
     found = []
     for source in db.scalars(select(Source).order_by(Source.name)):
         spec = assigned.get(source.node_id, {}).get(source.serial)
-        if spec and spec["kind"] == "tuner":
+        if spec and spec["kind"] in ("tuner", "multi"):
             node = db.get(Node, source.node_id)
             if node is not None:
                 found.append((source, node))
@@ -58,6 +60,7 @@ def list_tuners(request: Request, _user: User = Depends(tuner_user), db=Depends(
         controller = room.viewers.get(room.controller) if room else None
         status = ctx.status.get((source.node_id, source.serial), {})
         items.append({"source_id": source.id, "name": source.name, "node_name": node.name,
+                      "view_only": bool(room and room.state.get("view_only")) or bool(source.multichannel),
                       "state": status.get("state", ""), "error": status.get("error", ""),
                       "viewers": len(room.viewers) if room else 0, "controller": controller.name if controller else None})
     return items
@@ -77,9 +80,17 @@ def _allowed(ctx, websocket: WebSocket, source_id: int) -> tuple[User, tuple[int
         if source is None:
             return "That SDR doesn't exist."
         if not any(s.id == source_id for s, _ in _tuner_sources(ctx, db)):
-            return f"{source.name} isn't set up as a tuner right now. Assign it a tuner target on the Sources page."
+            return f"{source.name} isn't set up as a tuner right now. Assign it a tuner target, or make it multi-channel, on the Sources page."
         db.expunge(user)
         return user, (source.node_id, source.serial), source.name
+
+
+async def _close(websocket: WebSocket, code: int = 1000) -> None:
+    """A browser that vanished may already have closed the socket; that is not an error."""
+    try:
+        await websocket.close(code=code)
+    except (RuntimeError, WebSocketDisconnect):
+        pass
 
 
 @router.websocket("/tuner/{source_id}/ws")
@@ -87,70 +98,85 @@ async def tuner_socket(websocket: WebSocket, source_id: int):
     ctx = websocket.app.state.ctx
     origin = websocket.headers.get("origin")
     if origin is None or not origin_permitted(ctx.cfg, origin, websocket.headers):
-        await websocket.close(code=1008)
+        await _close(websocket, 1008)
+        return
+    ip = client_ip(ctx.cfg, websocket.client.host if websocket.client else None, websocket.headers)
+    key = f"tuner-ws:{ip}"
+    if ctx.limiter.blocked(key, WS_ATTEMPTS_LIMIT, WS_ATTEMPTS_WINDOW):
+        await _close(websocket, 4429)
+        return
+    # No session cookie means no chance of getting in: refuse before spending a thread hop
+    # and DB reads on it. Same cookie the rest of the app signs in with.
+    if not websocket.cookies.get(COOKIE_NAME):
+        ctx.limiter.hit(key, WS_ATTEMPTS_WINDOW)
+        await websocket.accept()
+        await websocket.send_text(json.dumps({"t": "error", "detail": "Sign in again to use the tuner.", "fatal": True}))
+        await _close(websocket, 4403)
         return
     allowed = await asyncio.to_thread(_allowed, ctx, websocket, source_id)
     await websocket.accept()
     if isinstance(allowed, str):
+        ctx.limiter.hit(key, WS_ATTEMPTS_WINDOW)
         await websocket.send_text(json.dumps({"t": "error", "detail": allowed, "fatal": True}))
-        await websocket.close(code=4403)
+        await _close(websocket, 4403)
         return
     user, key, source_name = allowed
+    viewer = None
+    tasks: list[asyncio.Task] = []
     try:
-        viewer = ctx.tuners.join(key, user.id, user.name or user.email, user.role == "admin",
-                                 can_own="tuner" in effective_permissions(user))
-    except TunerError as exc:
-        await websocket.send_text(json.dumps({"t": "error", "detail": str(exc), "fatal": True}))
-        await websocket.close(code=4429)
-        return
-    ip = client_ip(ctx.cfg, websocket.client.host if websocket.client else None, websocket.headers)
-    ctx.audit("tuner.opened", user=user, ip=ip, target=source_name)
-    await websocket.send_text(json.dumps({"t": "hello", "source": source_name, "you": viewer.id}))
+        try:
+            viewer = ctx.tuners.join(key, user.id, user.name or user.email, user.role == "admin",
+                                     can_own="tuner" in effective_permissions(user))
+        except TunerError as exc:
+            await websocket.send_text(json.dumps({"t": "error", "detail": str(exc), "fatal": True}))
+            await _close(websocket, 4429)
+            return
+        ctx.audit("tuner.opened", user=user, ip=ip, target=source_name)
+        await websocket.send_text(json.dumps({"t": "hello", "source": source_name, "you": viewer.id}))
 
-    async def sender():
-        while True:
-            kind, data = await viewer.queue.get()
-            if kind == "bytes":
-                await websocket.send_bytes(data)
-            else:
-                await websocket.send_text(data)
+        async def sender():
+            while True:
+                kind, data = await viewer.queue.get()
+                if kind == "bytes":
+                    await websocket.send_bytes(data)
+                else:
+                    await websocket.send_text(data)
 
-    async def receiver():
-        while True:
-            text = await websocket.receive_text()
-            if len(text) > MAX_MESSAGE:
-                continue
-            try:
-                message = json.loads(text)
-                if isinstance(message, dict):
-                    ctx.tuners.command(key, viewer, message)
-            except ValueError:
-                continue
-            except TunerError as exc:
-                viewer.put(("text", json.dumps({"t": "error", "detail": str(exc)})))
+        async def receiver():
+            while True:
+                text = await websocket.receive_text()
+                if len(text) > MAX_MESSAGE:
+                    continue
+                try:
+                    message = json.loads(text)
+                    if isinstance(message, dict):
+                        ctx.tuners.command(key, viewer, message)
+                except ValueError:
+                    continue
+                except TunerError as exc:
+                    viewer.put(("text", json.dumps({"t": "error", "detail": str(exc)})))
 
-    async def recheck():
-        # A disabled account, a signed-out session or a reassigned SDR ends an open tuner too.
-        while True:
-            await asyncio.sleep(RECHECK_SECONDS)
-            still = await asyncio.to_thread(_allowed, ctx, websocket, source_id)
-            if isinstance(still, str):
-                await websocket.send_text(json.dumps({"t": "error", "detail": still, "fatal": True}))
-                return
+        async def recheck():
+            # A disabled account, a signed-out session or a reassigned SDR ends an open tuner too.
+            while True:
+                await asyncio.sleep(RECHECK_SECONDS)
+                still = await asyncio.to_thread(_allowed, ctx, websocket, source_id)
+                if isinstance(still, str):
+                    await websocket.send_text(json.dumps({"t": "error", "detail": still, "fatal": True}))
+                    return
 
-    tasks = [asyncio.create_task(c()) for c in (sender, receiver, recheck)]
-    try:
+        tasks = [asyncio.create_task(c()) for c in (sender, receiver, recheck)]
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
+        # Everything from the join onwards cleans up here, so a browser vanishing or an audit
+        # error can't leave a viewer holding a slot and syncing a listener nobody watches.
         for task in tasks:
             task.cancel()
-        ctx.tuners.leave(key, viewer)
-        try:
-            await websocket.close()
-        except RuntimeError:
-            pass
+        if viewer is not None:
+            ctx.tuners.leave(key, viewer)
+        await _close(websocket)
 
 
 # --- bookmarks ------------------------------------------------------------------------------
@@ -311,7 +337,7 @@ def remove_folder(name: str, user: User = Depends(tuner_user), db=Depends(get_db
 # --- import and export -----------------------------------------------------------------------------
 class ImportBody(BaseModel):
     format: str = Field(pattern="^(sentrysdr|gqrx|sdrpp)$")
-    text: str = Field(max_length=900_000)
+    text: str = Field(max_length=400_000)  # under the 1 MB body cap, so multibyte files parse instead of hitting 413
     replace: bool = False
 
 

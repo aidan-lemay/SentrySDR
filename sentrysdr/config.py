@@ -122,6 +122,22 @@ def is_local_ip(value: str | None) -> bool:
     return addr.is_loopback or addr.is_private or addr.is_link_local or addr in TAILSCALE_NETWORK
 
 
+def _string_list(section: str, key: str, value) -> list:
+    """These keys must be arrays of strings. A bare string like serials = "12345678" would
+    otherwise quietly become one entry per character."""
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        shape = "an array of strings" if isinstance(value, list) else "an array, not a single value"
+        raise ConfigError(f"{section}.{key} must be {shape}")
+    return value
+
+
+def _number(section: str, key: str, value, cast):
+    try:
+        return cast(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{section}.{key} must be a number") from exc
+
+
 def _lan_bindable(host: str) -> bool:
     """A wildcard is allowed because local_access refuses public peers per request."""
     try:
@@ -155,25 +171,25 @@ def load_config(path: str | Path) -> Config:
         role=node.get("role", "master"),
         node_name=node.get("name", "sentrysdr"),
         bind_host=server.get("bind_host", "127.0.0.1"),
-        bind_port=int(server.get("bind_port", 8642)),
+        bind_port=_number("server", "bind_port", server.get("bind_port", 8642), int),
         public_url=server.get("public_url", "http://localhost:8642"),
-        extra_origins=list(server.get("extra_origins", [])),
+        extra_origins=_string_list("server", "extra_origins", server.get("extra_origins", [])),
         allow_public_bind=bool(server.get("allow_public_bind", False)),
         local_access=bool(server.get("local_access", False)),
         timezone=server.get("timezone", "UTC"),
-        trusted_proxies=list(proxy.get("trusted_proxies", [])),
+        trusted_proxies=_string_list("proxy", "trusted_proxies", proxy.get("trusted_proxies", [])),
         client_ip_header=proxy.get("client_ip_header", ""),
         data_dir=data_dir,
         recordings_dir=Path(storage.get("recordings_dir", data_dir / "recordings")),
         log_dir=Path(storage.get("log_dir", data_dir / "logs")),
-        serials=[str(s) for s in sdr.get("serials", [])],
+        serials=_string_list("sdr", "serials", sdr.get("serials", [])),
         master_url=master.get("url", ""),
         enrollment_token=master.get("enrollment_token", ""),
-        spool_max_mb=int(master.get("spool_max_mb", 2048)),
-        hang_seconds=float(calls.get("hang_seconds", 2.0)),
-        min_call_seconds=float(calls.get("min_call_seconds", 0.5)),
-        max_call_seconds=int(calls.get("max_call_seconds", 1800)),
-        bin_dirs=[Path(p) for p in raw.get("binaries", {}).get("search_dirs", [])],
+        spool_max_mb=_number("master", "spool_max_mb", master.get("spool_max_mb", 2048), int),
+        hang_seconds=_number("calls", "hang_seconds", calls.get("hang_seconds", 2.0), float),
+        min_call_seconds=_number("calls", "min_call_seconds", calls.get("min_call_seconds", 0.5), float),
+        max_call_seconds=_number("calls", "max_call_seconds", calls.get("max_call_seconds", 1800), int),
+        bin_dirs=[Path(p) for p in _string_list("binaries", "search_dirs", raw.get("binaries", {}).get("search_dirs", []))],
         rtl_tcp_bind=str(rtl_tcp.get("bind", "127.0.0.1")),
         rtl_tcp_allow_public=bool(rtl_tcp.get("allow_public", False)),
     )

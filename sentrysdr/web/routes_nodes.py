@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import math
+import shutil
 import tempfile
 import time
 import uuid
@@ -19,11 +20,11 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Reque
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from .. import BUILD_ID, __version__, aio, feeds, security
+from .. import BUILD_ID, __version__, aio, feeds, security, toneouts
 from ..config import SERIAL_RE
 from ..context import Context
-from ..engine import MeasureError
-from ..models import Node, Source, Target, User
+from ..engine import MeasureError, clean_unit_id
+from ..models import Node, PeerLink, Recorder, Source, Target, User
 from .deps import admin_user, ctx_of, get_db, ip_of
 
 log = logging.getLogger("sentrysdr.nodes")
@@ -33,6 +34,9 @@ ENROLL_TOKEN_SECONDS = 86400
 ENROLL_LIMIT = 10
 ENROLL_WINDOW = 3600
 MAX_CALL_BYTES = 256 * 1024 * 1024
+CALL_UPLOAD_LIMIT = 20  # calls per node per minute
+CALL_UPLOAD_WINDOW = 60
+CALL_UPLOAD_RESERVE_BYTES = 1024 ** 3  # leave at least this much disk free
 MAX_FRAME_SERIAL = 64
 
 
@@ -56,7 +60,7 @@ def _view(ctx: Context, node: Node) -> dict:
 @router.get("")
 def list_nodes(request: Request, _admin: User = Depends(admin_user), db=Depends(get_db)):
     ctx = ctx_of(request)
-    return [_view(ctx, n) for n in db.scalars(select(Node).order_by(Node.id))]
+    return [_view(ctx, n) for n in db.scalars(select(Node).where(Node.hidden.is_not(True)).order_by(Node.id))]
 
 
 class NodeBody(BaseModel):
@@ -91,6 +95,20 @@ def revoke_node(node_id: int, request: Request, admin: User = Depends(admin_user
         ctx.loop.call_soon_threadsafe(link.disconnect)
     ctx.audit("node.revoked", user=admin, ip=ip_of(request), target=node.name)
     return {"detail": "Revoked"}
+
+
+@router.post("/{node_id}/hide")
+def hide_node(node_id: int, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
+    """Take a revoked node off the list. Its row stays, since its SDR entries still refer to it."""
+    node = db.get(Node, node_id)
+    if node is None or node.is_local or node.hidden:
+        raise HTTPException(404, "Node not found")
+    if node.status != "revoked":
+        raise HTTPException(409, "Revoke the node before removing it.")
+    node.hidden = True
+    db.commit()
+    ctx_of(request).audit("node.removed", user=admin, ip=ip_of(request), target=node.name)
+    return {"detail": "Removed"}
 
 
 class QuietBody(BaseModel):
@@ -168,6 +186,9 @@ def _authenticate(ctx: Context, db, authorization: str | None) -> Node:
     return node
 
 
+TONE_LABEL_RE = re.compile(r"\d{2,3}\.\d Hz|DCS \d{3}[NI]")  # as subaudible.label
+
+
 def clean_meta(raw: dict, node: Node, db) -> dict:
     """Validate a slave's call metadata and tie it to that node's own source."""
     try:
@@ -181,10 +202,14 @@ def clean_meta(raw: dict, node: Node, db) -> dict:
             "recorder_name": str(raw.get("recorder_name", ""))[:120],
             "frequency_hz": int(raw.get("frequency_hz", 0)),
             "modulation": str(raw.get("modulation", ""))[:12],
+            "unit_id": clean_unit_id(raw.get("unit_id")),
             "started_at": float(raw["started_at"]),
             "ended_at": float(raw["ended_at"]),
             "duration": float(raw["duration"]),
         }
+        tone = raw.get("tone")
+        meta["tone"] = tone if isinstance(tone, str) and TONE_LABEL_RE.fullmatch(tone) else None
+        meta["pages"] = toneouts.clean_pages(raw.get("pages"))
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(422, "Invalid call metadata") from exc
     times = (meta["started_at"], meta["ended_at"])
@@ -194,8 +219,17 @@ def clean_meta(raw: dict, node: Node, db) -> dict:
         raise HTTPException(403, "That serial doesn't belong to this node")
     source = db.scalar(select(Source).where(Source.node_id == node.id, Source.serial == serial))
     meta["source_id"] = source.id if source else None
-    # An enrolled node is trusted to name a target; a revoked key can't reach here.
-    if meta["target_id"] is not None and db.get(Target, meta["target_id"]) is None:
+    if meta["target_id"] is not None:
+        # A node may only attribute a call to a target assigned to its own source.
+        # Without this, a compromised slave could borrow another target's upload
+        # credentials and feed identity by naming its id.
+        if source is None or db.scalar(select(Recorder.id).where(
+                Recorder.source_id == source.id, Recorder.target_id == meta["target_id"])) is None:
+            raise HTTPException(403, "That target isn't assigned to this source")
+    if node.is_peer:
+        # A peer's target ids mean something only on the peer, and must never name one of
+        # ours by accident. Identity is rewritten in store_call from our adoption, or
+        # nothing of ours runs on the call.
         meta["target_id"] = None
     return meta
 
@@ -213,10 +247,20 @@ async def receive_call(
 ):
     ctx = ctx_of(request)
     node = _authenticate(ctx, db, authorization)
+    if node.is_peer and not (node.grants or {}).get("calls"):
+        raise HTTPException(403, "Calls aren't granted to this peer")
+    key = f"node-call:{node.id}"
+    if ctx.limiter.blocked(key, CALL_UPLOAD_LIMIT, CALL_UPLOAD_WINDOW):
+        raise HTTPException(429, "Too many calls from this node. Try again shortly.")
+    ctx.limiter.hit(key, CALL_UPLOAD_WINDOW)
+    if shutil.disk_usage(ctx.cfg.recordings_dir).free <= CALL_UPLOAD_RESERVE_BYTES:
+        raise HTTPException(507, "Not enough free disk space for another call")
     try:
         clean = clean_meta(json.loads(meta), node, db)
     except ValueError as exc:
         raise HTTPException(422, "Invalid call metadata") from exc
+    node_name = node.name
+    db.close()  # the audio upload can be large; don't hold a pool connection for it
     with tempfile.TemporaryDirectory(dir=ctx.cfg.recordings_dir) as tmp:
         path = Path(tmp) / "call.mp3"
         size = 0
@@ -225,10 +269,12 @@ async def receive_call(
                 size += len(chunk)
                 if size > MAX_CALL_BYTES:
                     raise HTTPException(413, "Call is too large")
-                handle.write(chunk)
+                await asyncio.to_thread(handle.write, chunk)  # 256 MB of writes mustn't stall the loop
         if not _looks_like_mp3(path):
             raise HTTPException(422, "Audio is not MP3")
-        created = await asyncio.to_thread(ctx.store_call, clean, path, node.name)
+        if shutil.disk_usage(ctx.cfg.recordings_dir).free <= CALL_UPLOAD_RESERVE_BYTES:
+            raise HTTPException(507, "Not enough free disk space for another call")
+        created = await asyncio.to_thread(ctx.store_call, clean, path, node_name)
     return {"stored": created, "id": clean["id"]}
 
 
@@ -237,23 +283,32 @@ class NodeLink:
 
     def __init__(self, ctx: Context, node_id: int, websocket: WebSocket):
         self.ctx, self.node_id, self.ws = ctx, node_id, websocket
+        # Peers share their sockets through the same outbox (live demands, revoke), but
+        # nothing desired is ever queued at them; context.apply_assignments skips is_peer.
+        self.is_peer = False
         self._last_desired: str | None = None
         self.outbox: asyncio.Queue = asyncio.Queue(256)
 
-    def request_live(self, serial: str, on: bool) -> None:
-        self._queue({"t": "live", "serial": serial, "on": on})
+    def request_live(self, serial: str, on: bool, frequency_hz: int | None = None) -> bool:
+        message = {"t": "live", "serial": serial, "on": on}
+        if frequency_hz is not None:
+            message["frequency_hz"] = frequency_hz
+        return self._queue(message)
 
-    def request_measure(self, request_id: str, serial: str, request: dict) -> None:
-        self._queue({"t": "measure", "id": request_id, "serial": serial, **request})
+    def request_measure(self, request_id: str, serial: str, request: dict) -> bool:
+        return self._queue({"t": "measure", "id": request_id, "serial": serial, **request})
 
-    def send(self, message: dict) -> None:
-        self._queue(message)
+    def send(self, message: dict) -> bool:
+        """Queue a message for the slave. False means it was dropped and never sent."""
+        return self._queue(message)
 
-    def _queue(self, message: dict) -> None:
+    def _queue(self, message: dict) -> bool:
         try:
             self.outbox.put_nowait(json.dumps(message))
         except asyncio.QueueFull:
             log.warning("node %s outbox full; dropping a message", self.node_id)
+            return False
+        return True
 
     async def send_desired(self, assignments: dict) -> None:
         payload = json.dumps(assignments, sort_keys=True)
@@ -288,8 +343,38 @@ def decode_tuner_frame(frame: bytes) -> tuple[str, bytes] | None:
     return serial, frame[2 + frame[1]:]
 
 
+LIVE_CHANNEL_RE = re.compile(r"^#[0-9]{1,9}$")
+
+
+def live_serial(key: str) -> str | None:
+    """A live stream's SDR: the key is its serial, or serial#target for one channel of a multi-channel SDR."""
+    serial, mark, channel = key.partition("#")
+    if not SERIAL_RE.match(serial) or (mark and not LIVE_CHANNEL_RE.match(mark + channel)):
+        return None
+    return serial
+
+
+def clean_channel_status(raw) -> dict:
+    """A multi-channel SDR's per-channel state, as a slave reports it."""
+    clean = {}
+    for key, value in list((raw or {}).items())[:16] if isinstance(raw, dict) else []:
+        if not str(key).isdigit() or not isinstance(value, dict):
+            continue
+        level = value.get("level_db")
+        clean[str(key)] = {
+            "in_call": bool(value.get("in_call")), "call_started": _epoch(value.get("call_started")),
+            "last_call_at": _epoch(value.get("last_call_at")),
+            "level_db": round(float(level), 1) if isinstance(level, (int, float)) and math.isfinite(level) else None,
+        }
+    return clean
+
+
+def _load(value) -> float | None:
+    return round(float(value), 3) if isinstance(value, (int, float)) and math.isfinite(value) and 0 <= value <= 100 else None
+
+
 def decode_live_frame(frame: bytes) -> tuple[str, int, bytes] | None:
-    """Frame layout: 1 byte serial length, serial, 4 byte big-endian rate, PCM."""
+    """Frame layout: 1 byte key length, key (a serial, or serial#target), 4 byte big-endian rate, PCM."""
     if len(frame) < 6 or frame[0] == 0 or frame[0] > MAX_FRAME_SERIAL or len(frame) < 5 + frame[0]:
         return None
     length = frame[0]
@@ -297,7 +382,7 @@ def decode_live_frame(frame: bytes) -> tuple[str, int, bytes] | None:
         serial = frame[1:1 + length].decode()
     except UnicodeDecodeError:
         return None
-    if not SERIAL_RE.match(serial):
+    if live_serial(serial) is None:
         return None
     rate = int.from_bytes(frame[1 + length:5 + length], "big")
     if rate not in (8000, 16000):
@@ -353,6 +438,65 @@ def clean_feed_status(raw) -> dict:
     return clean
 
 
+def store_agent_data(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
+    """A decoded data message from a slave, tied to that node's own source and target."""
+    serial = str(message.get("serial") or "")
+    data = message.get("data")
+    if serial not in allowed or not isinstance(data, dict):
+        return
+    at = _epoch(data.get("at"))
+    note = str(data.get("note") or "").strip()[:500]
+    try:
+        target_id = int(data["target_id"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if at is None or not note:
+        return
+    with ctx.db() as session:
+        source = session.scalar(select(Source).where(Source.node_id == node_id, Source.serial == serial))
+        if source is None or session.scalar(select(Recorder.id).where(
+                Recorder.source_id == source.id, Recorder.target_id == target_id)) is None:
+            return
+        node, target = session.get(Node, node_id), session.get(Target, target_id)
+        if node is None or target is None:
+            return
+        meta = {
+            "serial": serial, "source_id": source.id, "source_name": source.name,
+            "target_id": target.id, "target_name": target.name, "recorder_name": "",
+            "frequency_hz": target.frequency_hz, "modulation": target.modulation, "at": at, "note": note,
+        }
+        node_name = node.name
+    ctx.store_data_event(meta, node_name)
+
+
+def store_peer_data(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
+    """A peer's decoded data message, named by our adopted target when there is one."""
+    serial = str(message.get("serial") or "")
+    data = message.get("data")
+    if serial not in allowed or not isinstance(data, dict):
+        return
+    at = _epoch(data.get("at"))
+    note = str(data.get("note") or "").strip()[:500]
+    if at is None or not note:
+        return
+    with ctx.db() as session:
+        source = session.scalar(select(Source).where(Source.node_id == node_id, Source.serial == serial))
+        node = session.get(Node, node_id)
+        if source is None or node is None:
+            return
+        adopted = ctx._adopted_peer_target(session, {"source_id": source.id})
+        target_id = adopted.id if adopted is not None else None
+        target_name = adopted.name if adopted is not None else str(data.get("target_name") or source.name)[:120]
+        meta = {
+            "serial": serial, "source_id": source.id, "source_name": source.name,
+            "target_id": target_id, "target_name": target_name, "recorder_name": "",
+            "frequency_hz": int(data.get("frequency_hz") or 0),
+            "modulation": str(data.get("modulation") or "")[:12], "at": at, "note": note,
+        }
+        node_name = node.name
+    ctx.store_data_event(meta, node_name)
+
+
 def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message: dict) -> None:
     kind = message.get("t")
     if kind == "status":
@@ -362,8 +506,12 @@ def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message
                     "state": str(status.get("state", ""))[:16], "error": str(status.get("error", ""))[:300],
                     "in_call": bool(status.get("in_call")), "call_started": _epoch(status.get("call_started")),
                     "last_call_at": _epoch(status.get("last_call_at")),
+                    "last_heard_at": _epoch(status.get("last_heard_at")),
+                    "heard": str(status.get("heard") or "")[:300],
                     "note": str(status.get("note") or "")[:300], "feeds": clean_feed_status(status.get("feeds")),
                     "rtl_tcp": clean_rtl_tcp_status(status.get("rtl_tcp")),
+                    "channels": clean_channel_status(status.get("channels")),
+                    "load": _load(status.get("load")),
                 })
     elif kind == "measure_result":
         ctx.finish_measure(node_id, message)
@@ -376,6 +524,48 @@ def handle_agent_message(ctx: Context, node_id: int, allowed: list[str], message
         serial, track_kind = message.get("serial"), message.get("kind")
         if serial in allowed and track_kind in ("adsb", "ais", "acars") and isinstance(message.get("data"), dict):
             ctx.update_tracks(track_kind, node_id, serial, message["data"])
+    elif kind == "data":
+        store_agent_data(ctx, node_id, allowed, message)
+
+
+PEER_GRANTS = ("tracks", "listen", "calls")
+
+
+def clean_peer_grants(raw) -> dict:
+    """A peer's link-level grants: which of its feeds this server may take."""
+    raw = raw if isinstance(raw, dict) else {}
+    return {grant: bool(raw.get(grant)) for grant in PEER_GRANTS}
+
+
+def clean_peer_manifest(raw) -> list[dict]:
+    """The sources a peer shares, as its hello carried them."""
+    if not isinstance(raw, list):
+        return []
+    clean = []
+    for item in raw[:64]:
+        if not isinstance(item, dict):
+            continue
+        serial = str(item.get("serial") or "")
+        if not SERIAL_RE.match(serial):
+            continue
+        try:
+            frequency_hz = int(item.get("frequency_hz") or 0)
+        except (TypeError, ValueError):
+            frequency_hz = 0
+        clean.append({
+            "serial": serial, "name": str(item.get("name") or serial)[:120],
+            "kind": str(item.get("kind") or "audio")[:12],
+            "modulation": str(item.get("modulation") or "")[:12],
+            "frequency_hz": frequency_hz, "multichannel": bool(item.get("multichannel")),
+        })
+    return clean
+
+
+async def _close_socket(websocket: WebSocket, code: int) -> None:
+    try:
+        await websocket.close(code=code)
+    except (RuntimeError, WebSocketDisconnect):
+        pass
 
 
 @router.websocket("/agent/ws")
@@ -385,9 +575,18 @@ async def agent_socket(websocket: WebSocket):
         try:
             node = _authenticate(ctx, db, websocket.headers.get("authorization"))
         except HTTPException:
-            await websocket.close(code=4401)
+            await _close_socket(websocket, 4401)
             return
-        node_id, node_name = node.id, node.name
+        is_peer, node_id = node.is_peer, node.id
+        if is_peer:
+            link = db.scalar(select(PeerLink).where(PeerLink.node_id == node.id))
+            if link is None or not link.enabled:
+                await _close_socket(websocket, 4403)
+                return
+    if is_peer:
+        await _peer_socket(ctx, node_id, websocket)
+        return
+    node_name = node.name
 
     await websocket.accept()
     ip = security.client_ip(ctx.cfg, websocket.client.host if websocket.client else None, websocket.headers)
@@ -413,9 +612,9 @@ async def agent_socket(websocket: WebSocket):
         ctx.kick()
         # A listener may already be waiting (for example, after a reconnect).
         for key in ctx.live.active_keys():
-            owner, _, serial = key.partition(":")
+            owner, _, _serial = key.partition(":")
             if owner == str(node_id):
-                link.request_live(serial, True)
+                ctx._live_demand(key, True)
         last_seen_written = time.monotonic()
         while True:
             packet = await websocket.receive()
@@ -427,7 +626,7 @@ async def agent_socket(websocket: WebSocket):
                     ctx.tuners.from_node(node_id, tuned[0], "frame", tuned[1])
             elif packet.get("bytes") is not None:
                 decoded = decode_live_frame(packet["bytes"])
-                if decoded and decoded[0] in allowed:
+                if decoded and live_serial(decoded[0]) in allowed:
                     ctx.live.feed(ctx.live_key(node_id, decoded[0]), decoded[2], decoded[1])
             elif packet.get("text"):
                 try:
@@ -447,6 +646,94 @@ async def agent_socket(websocket: WebSocket):
         if ctx.node_links.get(node_id) is link:
             del ctx.node_links[node_id]
             ctx.tuners.node_gone(node_id)
+            for serial in allowed:
+                ctx.status.pop((node_id, serial), None)
+            ctx.audit("node.disconnected", ip=ip, target=node_name)
+
+
+async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
+    """The receiver's end of a peer's link, over the same socket slaves dial into.
+
+    A peer sends a manifest instead of serials, and its status, tracks, live PCM and
+    calls are honored only where the hello's grants allow. Nothing is ever pushed back
+    at it; B ignores anything like that if one arrives anyway.
+    """
+    await websocket.accept()
+    ip = security.client_ip(ctx.cfg, websocket.client.host if websocket.client else None, websocket.headers)
+    link = NodeLink(ctx, node_id, websocket)
+    link.is_peer = True
+    allowed: list[str] = []
+    grants: dict = {}
+    writer = None
+    node_name = ""
+    try:
+        hello = json.loads(await aio.wait_for(websocket.receive_text(), 15))
+        manifest = clean_peer_manifest(hello.get("sources"))
+        if not manifest:
+            raise ValueError("empty manifest")
+        allowed = [item["serial"] for item in manifest]
+        grants = clean_peer_grants(hello.get("grants"))
+        node_name = str(hello.get("name") or "")[:120]
+        version = _short_text(hello.get("version"), 32, r"[0-9A-Za-z.+-]+")
+        build = _short_text(hello.get("build"), 16, r"[0-9a-f]+")
+        await asyncio.to_thread(ctx.accept_peer, node_id, node_name, version, build, manifest, grants)
+        previous = ctx.node_links.get(node_id)
+        if previous is not None:
+            await previous.ws.close(code=4409)
+        ctx.node_links[node_id] = link
+        writer = asyncio.create_task(link.writer())
+        link.send({"t": "hello", "accepted": True})
+        if version != __version__ or build != BUILD_ID:
+            # A warning, never a refusal: feeds still work.
+            link.send({"t": "warning", "text": f"{node_name or 'peer'} runs version {version or 'unknown'} "
+                                               f"({build or 'unknown build'}) while this server runs {__version__} ({BUILD_ID}). "
+                                               "Upgrade it so feeds keep working."})
+        ctx.audit("node.connected", ip=ip, target=node_name)
+        ctx.kick()
+        # A listener may already be waiting (for example, after a reconnect).
+        for key in ctx.live.active_keys():
+            owner, _, _serial = key.partition(":")
+            if owner == str(node_id):
+                ctx._live_demand(key, True)
+        last_seen_written = time.monotonic()
+        refused = {"tracks": False, "live": False}
+        while True:
+            packet = await websocket.receive()
+            if packet["type"] == "websocket.disconnect":
+                break
+            if packet.get("bytes") is not None:
+                decoded = decode_live_frame(packet["bytes"])
+                if decoded and live_serial(decoded[0]) in allowed:
+                    if grants["listen"]:
+                        ctx.live.feed(ctx.live_key(node_id, decoded[0]), decoded[2], decoded[1])
+                    elif not refused["live"]:
+                        refused["live"] = True
+                        link.send({"t": "error", "text": "live audio isn't granted to this peer link"})
+            elif packet.get("text"):
+                try:
+                    message = json.loads(packet["text"])
+                    kind = message.get("t")
+                    if kind == "status" or (kind == "tracks" and grants["tracks"]):
+                        handle_agent_message(ctx, node_id, allowed, message)
+                    elif kind == "data" and grants["calls"]:
+                        store_peer_data(ctx, node_id, allowed, message)
+                    elif kind == "tracks" and not refused["tracks"]:
+                        refused["tracks"] = True
+                        link.send({"t": "error", "text": "tracks aren't granted to this peer link"})
+                except ValueError:
+                    pass
+            if time.monotonic() - last_seen_written > 15:
+                last_seen_written = time.monotonic()
+                with ctx.db() as db:
+                    db.get(Node, node_id).last_seen_at = time.time()
+                    db.commit()
+    except (WebSocketDisconnect, asyncio.TimeoutError, ValueError, AttributeError):
+        pass
+    finally:
+        if writer:
+            writer.cancel()
+        if ctx.node_links.get(node_id) is link:
+            del ctx.node_links[node_id]
             for serial in allowed:
                 ctx.status.pop((node_id, serial), None)
             ctx.audit("node.disconnected", ip=ip, target=node_name)

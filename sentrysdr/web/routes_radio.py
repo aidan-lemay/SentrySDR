@@ -13,12 +13,12 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 
-from .. import emergencies, aio, capabilities, coverage, feeds, pipelines, schedule
+from .. import emergencies, aio, capabilities, coverage, feeds, keepalive, pipelines, schedule, subaudible
 from ..config import SERIAL_RE
 from ..context import Context
 from ..engine import MeasureError
-from ..models import ANTENNA_UNITS, Antenna, BroadcastifySystem, Node, Recorder, SdrProfile, Source, Target, User, free_rtl_tcp_port, now
-from .deps import admin_user, ctx_of, current_user, effective_permissions, get_db, ip_of, require
+from ..models import ANTENNA_UNITS, Antenna, KeepAliveSchedule, ToneTable, UploadSystem, Node, Recorder, SdrProfile, Source, Target, User, free_rtl_tcp_port, now
+from .deps import _current_session, admin_user, ctx_of, current_user, effective_permissions, get_db, ip_of, require
 from .routes_messages import annotate_aircraft
 
 router = APIRouter(prefix="/api")
@@ -156,6 +156,8 @@ class SourceBody(BaseModel):
     lon: float | None = Field(default=None, ge=-180, le=180)
     alt_m: float | None = Field(default=None, ge=-500, le=10000)
     quiet_offline: bool = False  # no warning while its stick is unplugged
+    # Multi-channel's limit for this SDR. None is the default; Check this machine suggests a number.
+    max_channels: int | None = Field(default=None, ge=1, le=pipelines.MULTI_MAX_CHANNELS)
 
     @field_validator("gain_steps")
     @classmethod
@@ -193,7 +195,8 @@ def _source_view(ctx: Context, db, source: Source, winners: dict, recorders: lis
     antenna = db.get(Antenna, source.antenna_id) if source.antenna_id else None
     return {
         "id": source.id, "node_id": source.node_id, "node_name": node.name if node else "",
-        "node_online": online, "serial": source.serial, "name": source.name,
+        "node_online": online, "is_peer": bool(node.is_peer) if node else False,
+        "serial": source.serial, "name": source.name,
         "description": source.description, "antenna_id": antenna.id if antenna else None,
         "antenna_name": antenna.name if antenna else "", "antenna_ranges": rated_ranges(antenna.ranges) if antenna else [],
         "gain_db": source.gain_db, "ppm": source.ppm,
@@ -201,8 +204,9 @@ def _source_view(ctx: Context, db, source: Source, winners: dict, recorders: lis
         "cap_min_hz": source.cap_min_hz, "cap_max_hz": source.cap_max_hz, "uses": source.uses or [],
         "state": status.get("state", "offline" if not online else "idle"),
         "error": status.get("error", ""), "in_call": status.get("in_call", False),
-        "note": status.get("note", ""), "feeds": status.get("feeds") or {}, "rtl_tcp": status.get("rtl_tcp") or {},
+        "note": status.get("note", ""), "feeds": status.get("feeds") or {},
         "call_started": status.get("call_started"), "last_call_at": status.get("last_call_at"),
+        "last_heard_at": status.get("last_heard_at"), "heard": status.get("heard", ""),
         "locked": bool(base and base.locked),
         "base_recorder_id": base.id if base else None,
         "base_target_id": base.target_id if base else None,
@@ -212,19 +216,62 @@ def _source_view(ctx: Context, db, source: Source, winners: dict, recorders: lis
         "active_is_schedule": bool(active and active.schedule_days is not None),
         "active_target": {
             "id": target.id, "name": target.name, "frequency_hz": target.frequency_hz,
-            "modulation": target.modulation, "kind": target.kind,
-            "squelch": profile.squelch if profile else target.squelch,
+            "modulation": target.modulation, "kind": target.kind, "description": target.description or "",
+            "squelch": profile.squelch_db if profile else target.squelch_db,
             "gain_db": profile.gain_db if profile else source.gain_db,
             "from_profile": profile is not None,
         } if target else None,
         "profiles": [_profile_view(p) for p in profiles],
+        "max_channels": _limit(source),
+        **_multi_view(ctx, db, source, active, recorders, status),
     }
+
+
+def _multi_view(ctx: Context, db, source: Source, active: Recorder | None, recorders: list[Recorder], status: dict) -> dict:
+    """A multi-channel SDR's channels, each with its own state, including schedules adding one now.
+
+    A schedule that has taken it over shows as usual, as the one active target.
+    """
+    if not source.multichannel:
+        return {"multichannel": False, "channels": [], "plan": None, "load": None}
+    mine = [r for r in recorders if r.source_id == source.id]
+    actives, bases = schedule.resolve_sets(mine, datetime.now(ctx.cfg.tz)).get(source.id, ([], []))
+    running, _, taken_over = ctx.running_recorders(db, source, actives, bases)
+    fitting, left_out = ctx.multi_channels(db, source, bases if taken_over else running)
+    by_recorder = {r.id: r for r in mine}
+    states = status.get("channels") or {}
+
+    def view(target_id, name, hz, mode, squelch, fits, recorder_id=None):
+        target = db.get(Target, target_id)
+        recorder = by_recorder.get(recorder_id)
+        state = states.get(str(target_id), {}) if fits and not taken_over else {}
+        return {"target_id": target_id, "name": name, "frequency_hz": hz, "modulation": mode, "squelch": squelch,
+                "fits": fits, "description": (target.description or "") if target else "",
+                "schedule": recorder.name if recorder is not None and recorder.schedule_days is not None else None,
+                "in_call": bool(state.get("in_call")), "last_call_at": state.get("last_call_at"), "level_db": state.get("level_db")}
+
+    channels = [view(c["target_id"], c["target_name"], c["frequency_hz"], c["modulation"], c["squelch"], True, c["recorder_id"])
+                for c in fitting]
+    for recorder in left_out:
+        target = db.get(Target, recorder.target_id)
+        if target is not None:
+            channels.append(view(target.id, target.name, target.frequency_hz, target.modulation, target.squelch_db, False, recorder.id))
+    plan = pipelines.multi_plan([(c["frequency_hz"], c["modulation"]) for c in fitting]) if fitting else None
+    result = {"multichannel": True, "channels": channels, "plan": None if taken_over else plan,
+              "load": status.get("load"), "taken_over": taken_over}
+    if not taken_over:
+        # The channels are what's running, not one target.
+        result["active_target"] = {"id": None, "name": f"{len(fitting)} channel{'' if len(fitting) == 1 else 's'}",
+                                   "frequency_hz": plan["center_hz"] if plan else None, "modulation": "multi", "kind": "multi",
+                                   "squelch": None, "gain_db": source.gain_db, "from_profile": False,
+                                   "description": ""} if fitting else None
+    return result
 
 
 def _profile_view(profile: SdrProfile) -> dict:
     return {
-        "target_id": profile.target_id, "squelch": profile.squelch, "gain_db": profile.gain_db,
-        "noise_level": profile.noise_level, "measured_at": profile.measured_at,
+        "target_id": profile.target_id, "squelch": profile.squelch_db, "gain_db": profile.gain_db,
+        "noise_level": profile.noise_db, "measured_at": profile.measured_at,
         "updated_by": profile.updated_by,
     }
 
@@ -242,10 +289,14 @@ def list_sources(request: Request, user: User = Depends(current_user), db=Depend
     views = []
     for source in sources:
         view = _source_view(ctx, db, source, winners, recorders)
+        online = view["node_online"]
+        status = ctx.status.get((source.node_id, source.serial), {}) if online else {}
         # Admins only: with the ID, someone else could feed aggregators as this receiver.
         if user.role == "admin":
             view["feeder_uuid"] = source.feeder_uuid
             view["rtl_tcp_port"] = source.rtl_tcp_port
+            # rtl_tcp has no authentication, so only admins may learn its host:port.
+            view["rtl_tcp"] = status.get("rtl_tcp") or {}
             view.update(lat=source.lat, lon=source.lon, alt_m=source.alt_m, quiet_offline=bool(source.quiet_offline))
         if "assign" not in effective_permissions(user):
             view["assigned_by"] = ""  # other people's email addresses
@@ -370,17 +421,28 @@ def delete_source(source_id: int, request: Request, admin: User = Depends(admin_
 # --- targets ---------------------------------------------------------------
 class TargetBody(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)  # what it's used for, shown under its name
     kind: str = "audio"
     frequency_hz: int = Field(ge=pipelines.FREQ_MIN_HZ, le=pipelines.FREQ_MAX_HZ)
     modulation: str = "nfm"
-    squelch: int = Field(default=50, ge=0, le=100000)
+    squelch: float | None = Field(default=-40.0, ge=pipelines.SQUELCH_DB_MIN, le=pipelines.SQUELCH_DB_MAX)  # dB; None is off
     volume_db: float = Field(default=0, ge=pipelines.VOLUME_MIN_DB, le=pipelines.VOLUME_MAX_DB)
+    # Takes a CTCSS tone out of NFM and FM audio. Kept as off for other modes.
+    tone_filter: str = Field(default="off", pattern=r"^(off|low|medium|high)$")
+    # Keep only calls with this CTCSS tone or DCS code: off, detect (tag only), ctcss:179.9, dcs:023 or dcs:023N.
+    tone_squelch: str = Field(default="off", max_length=12)
+    level_calls: bool = False  # one gain per recorded call, to a common level
+    decode_tone_outs: bool = False  # find QC2 and long-tone pages, named from a Tone table
+    decode_mdc: bool = False  # find MDC1200 unit ID bursts
+    decode_ge_star: bool = False  # find GE-Star unit ID bursts
+    ge_star_format: str = Field(default="B", pattern=r"^[A-P]$")
+    tone_table_id: int | None = None  # which tone table names this target's pages; None is the default table
     clearcut_enabled: bool = False
-    clearcut_system: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
-    clearcut_id: int | None = None
+    clearcut_system_ref: int | None = None  # an UploadSystem, as for Broadcastify
+    clearcut_id: int | None = Field(default=None, ge=0, le=2**31 - 1)  # talkgroup
     rdio_enabled: bool = False
-    rdio_system: int | None = None
-    rdio_talkgroup: int | None = None
+    rdio_system_ref: int | None = None
+    rdio_talkgroup: int | None = Field(default=None, ge=0, le=2**31 - 1)
     broadcastify_enabled: bool = False
     broadcastify_system_ref: int | None = None
     broadcastify_slot: int | None = Field(default=None, ge=1)
@@ -389,8 +451,16 @@ class TargetBody(BaseModel):
     feeds: dict | None = None
 
 
+# (service, enabled field, system field, talkgroup field, name), for each upload service.
+UPLOAD_FIELDS = (
+    ("broadcastify", "broadcastify_enabled", "broadcastify_system_ref", "broadcastify_slot", "Broadcastify"),
+    ("clearcut", "clearcut_enabled", "clearcut_system_ref", "clearcut_id", "ClearCut"),
+    ("rdio", "rdio_enabled", "rdio_system_ref", "rdio_talkgroup", "RDIO"),
+)
+
+
 def _validate_target(body: TargetBody, db, target_id: int | None = None) -> None:
-    allowed = {"audio": pipelines.ANALOG | set(pipelines.DIGITAL), "adsb": {"adsb"}, "ais": {"ais"}, "acars": {"acars"},
+    allowed = {"audio": pipelines.ANALOG | set(pipelines.DIGITAL), "adsb": {"adsb", "uat"}, "ais": {"ais"}, "acars": {"acars"},
                "rtltcp": {"rtltcp"}, "tuner": {"tuner"}}
     if body.modulation not in allowed.get(body.kind, set()):
         raise HTTPException(422, f"Modulation {body.modulation} doesn't fit a {body.kind} target")
@@ -408,17 +478,27 @@ def _validate_target(body: TargetBody, db, target_id: int | None = None) -> None
         body.feeds = feeds.clean(body.kind, body.feeds) or None
     except feeds.FeedError as exc:
         raise HTTPException(422, str(exc)) from None
-    if body.clearcut_enabled and (body.clearcut_id is None or not body.clearcut_system):
-        raise HTTPException(422, "ClearCut upload needs a system ID and a talkgroup")
-    if body.rdio_enabled and (body.rdio_system is None or body.rdio_talkgroup is None):
-        raise HTTPException(422, "RDIO upload needs a system and a talkgroup")
-    if body.broadcastify_enabled:
+    try:
+        subaudible.clean_rule(body.tone_squelch)
+    except ValueError as exc:
+        raise HTTPException(422, f"Tone squelch: {exc}") from None
+    for service, enabled, ref, talkgroup, name in UPLOAD_FIELDS:
+        if not getattr(body, enabled):
+            continue
         if body.kind != "audio":
-            raise HTTPException(422, "Only audio targets can upload to Broadcastify")
-        if body.broadcastify_system_ref is None or body.broadcastify_slot is None:
-            raise HTTPException(422, "Broadcastify upload needs a system and a slot")
-        if db.get(BroadcastifySystem, body.broadcastify_system_ref) is None:
-            raise HTTPException(422, "That Broadcastify system doesn't exist")
+            raise HTTPException(422, f"Only audio targets can upload to {name}")
+        if getattr(body, ref) is None or getattr(body, talkgroup) is None:
+            raise HTTPException(422, f"{name} upload needs a system and a {'slot' if service == 'broadcastify' else 'talkgroup'}")
+        system = db.get(UploadSystem, getattr(body, ref))
+        if system is None or system.kind != service:
+            raise HTTPException(422, f"That {name} system doesn't exist")
+    if body.tone_table_id is not None:
+        if not body.decode_tone_outs:
+            raise HTTPException(422, "Only a target that decodes tone-outs can pick a tone table")
+        table = db.get(ToneTable, body.tone_table_id)
+        if table is None:
+            raise HTTPException(422, f"Tone table {body.tone_table_id} doesn't exist")
+    if body.broadcastify_enabled:
         taken = db.scalar(select(Target).where(
             Target.broadcastify_enabled.is_(True), Target.broadcastify_system_ref == body.broadcastify_system_ref,
             Target.broadcastify_slot == body.broadcastify_slot, Target.id != (target_id or 0),
@@ -436,21 +516,58 @@ def _same_channel_warning(db, body: TargetBody, target_id: int | None = None) ->
     return None
 
 
+SQUELCH_COLUMNS = {"squelch", "squelch_db"}
+RETIRED_COLUMNS = SQUELCH_COLUMNS | {"clearcut_system", "rdio_system"}
+
+
 def _target_view(target: Target) -> dict:
-    return {c.name: getattr(target, c.name) for c in Target.__table__.columns}
+    view = {c.name: getattr(target, c.name) for c in Target.__table__.columns if c.name not in RETIRED_COLUMNS}
+    view["squelch"] = target.squelch_db  # dB, or None for off
+    view["tone_filter"] = target.tone_filter or "off"
+    view["tone_squelch"] = target.tone_squelch or "off"
+    view["level_calls"] = bool(target.level_calls)
+    view["decode_tone_outs"] = bool(target.decode_tone_outs)
+    view["decode_mdc"] = bool(target.decode_mdc)
+    view["decode_ge_star"] = bool(target.decode_ge_star)
+    view["ge_star_format"] = target.ge_star_format or "B"
+    view["tone_table_id"] = target.tone_table_id
+    view["tone_table_name"] = target.tone_table.name if target.tone_table_id else None
+    return view
 
 
-@router.get("/broadcastify-systems")
-def broadcastify_choices(_user: User = Depends(require("manage_targets")), db=Depends(get_db)):
+def _target_values(body: TargetBody) -> dict:
+    values = body.model_dump()
+    values["squelch_db"] = values.pop("squelch")
+    values["tone_filter"] = pipelines.clean_tone_filter(values["tone_filter"], body.modulation) if body.kind == "audio" else None
+    values["tone_squelch"] = pipelines.clean_tone_squelch(values["tone_squelch"], body.modulation) if body.kind == "audio" else None
+    values["level_calls"] = body.level_calls and body.kind == "audio"
+    values["decode_tone_outs"] = body.decode_tone_outs and body.kind == "audio" and body.modulation in pipelines.ANALOG
+    values["decode_mdc"] = body.decode_mdc and body.kind == "audio" and body.modulation in ("nfm", "fm")
+    values["decode_ge_star"] = body.decode_ge_star and body.kind == "audio" and body.modulation in ("nfm", "fm")
+    values["ge_star_format"] = body.ge_star_format if body.kind == "audio" and body.modulation in ("nfm", "fm") else "B"
+    # A target that no longer decodes tone-outs goes back to the default table.
+    values["tone_table_id"] = body.tone_table_id if values["decode_tone_outs"] else None
+    return values
+
+
+@router.get("/tone-tables")
+def list_tone_tables(user: User = Depends(current_user), db=Depends(get_db)):
+    """The named tone tables a target that decodes tone-outs can pick. Operators read this list."""
+    return [{"id": t.id, "name": t.name, "is_default": t.is_default}
+            for t in db.scalars(select(ToneTable).order_by(ToneTable.is_default.desc(), ToneTable.name))]
+
+
+@router.get("/upload-systems")
+def upload_system_choices(_user: User = Depends(require("manage_targets")), db=Depends(get_db)):
     """What a target can upload to. Keys stay with administrators, and on the server."""
-    return [{"id": s.id, "name": s.name, "system_id": s.system_id}
-            for s in db.scalars(select(BroadcastifySystem).order_by(BroadcastifySystem.name))]
+    return [{"id": s.id, "service": s.kind, "name": s.name, "system_id": s.label}
+            for s in db.scalars(select(UploadSystem).order_by(UploadSystem.service, UploadSystem.name))]
 
 
 # Upload IDs and feed addresses (some services' ports identify your station) are only for
 # people who manage targets. Everyone else gets what the pages they can see actually use.
 TARGET_PRIVATE_FIELDS = (
-    "clearcut_system", "clearcut_id", "rdio_system", "rdio_talkgroup", "broadcastify_system_ref", "broadcastify_slot", "feeds",
+    "clearcut_system_ref", "clearcut_id", "rdio_system_ref", "rdio_talkgroup", "broadcastify_system_ref", "broadcastify_slot", "feeds",
 )
 
 
@@ -470,7 +587,7 @@ def create_target(body: TargetBody, request: Request, user: User = Depends(requi
     _refuse_rtl_tcp(user, body)
     _validate_target(body, db)
     warning = _same_channel_warning(db, body)
-    target = Target(**body.model_dump())
+    target = Target(**_target_values(body))
     db.add(target)
     db.commit()
     ctx.audit("target.created", user=user, ip=ip_of(request), target=target.name)
@@ -507,7 +624,7 @@ def update_target(target_id: int, body: TargetBody, request: Request, user: User
     cleared = list(db.scalars(select(SdrProfile).where(SdrProfile.target_id == target_id))) if retuned else []
     for profile in cleared:
         db.delete(profile)
-    for key, value in body.model_dump().items():
+    for key, value in _target_values(body).items():
         setattr(target, key, value)
     db.commit()
     ctx.audit("target.updated", user=user, ip=ip_of(request), target=target.name,
@@ -526,8 +643,12 @@ def delete_target(target_id: int, request: Request, user: User = Depends(require
         raise HTTPException(403, "A locked recorder uses this target. Ask an administrator.")
     _refuse_rtl_tcp(user, target)
     name = target.name
+    audio = [schedule.audio_rel_path for schedule in db.scalars(
+        select(KeepAliveSchedule).where(KeepAliveSchedule.target_id == target_id))]
     db.delete(target)
     db.commit()
+    for rel_path in audio:
+        keepalive.remove_audio(ctx.cfg, rel_path)
     ctx.audit("target.deleted", user=user, ip=ip_of(request), target=name)
     ctx.kick()
     return {"detail": "Deleted"}
@@ -546,10 +667,14 @@ def _check_lock(ctx: Context, request: Request, user: User, recorder: Recorder |
 
 
 def _base_for(db, source_id: int) -> Recorder | None:
-    for recorder in db.scalars(select(Recorder).where(Recorder.source_id == source_id)):
-        if recorder.schedule_days is None:
-            return recorder
-    return None
+    """The source's base recorder; on a multi-channel SDR, a locked one first, so a lock covers them all."""
+    bases = _bases_for(db, source_id)
+    return next((r for r in bases if r.locked), bases[0] if bases else None)
+
+
+def _bases_for(db, source_id: int) -> list[Recorder]:
+    return list(db.scalars(select(Recorder).where(Recorder.source_id == source_id, Recorder.schedule_days.is_(None))
+                           .order_by(Recorder.id)))
 
 
 def _range_warning(db, source: Source, target: Target) -> str | None:
@@ -608,9 +733,11 @@ def assign(source_id: int, body: AssignBody, request: Request, user: User = Depe
     base = _base_for(db, source_id)
     _check_lock(ctx, request, user, base)
     warning = None
+    if source.multichannel and body.target_id is not None:
+        raise HTTPException(409, "This SDR is multi-channel: add or remove its channels instead.")
     if body.target_id is None:
-        if base:
-            db.delete(base)
+        for recorder in _bases_for(db, source_id):  # every channel, on a multi-channel SDR
+            db.delete(recorder)
         target_name = None
     else:
         target = db.get(Target, body.target_id)
@@ -637,7 +764,8 @@ def lock_source(source_id: int, request: Request, admin: User = Depends(admin_us
     base = _base_for(db, source_id)
     if source is None or base is None:
         raise HTTPException(409, "Assign a target before locking this source")
-    base.locked = True
+    for recorder in _bases_for(db, source_id):
+        recorder.locked = True
     db.commit()
     ctx.audit("source.locked", user=admin, ip=ip_of(request), target=source.name)
     return {"detail": "Locked"}
@@ -646,12 +774,125 @@ def lock_source(source_id: int, request: Request, admin: User = Depends(admin_us
 @router.delete("/sources/{source_id}/lock")
 def unlock_source(source_id: int, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
     ctx = ctx_of(request)
-    base = _base_for(db, source_id)
-    if base is not None:
-        base.locked = False
-        db.commit()
+    for recorder in _bases_for(db, source_id):
+        recorder.locked = False
+    db.commit()
     ctx.audit("source.unlocked", user=admin, ip=ip_of(request), target=str(source_id))
     return {"detail": "Unlocked"}
+
+
+# --- multi-channel: several voice targets on one SDR ---------------------------------------
+class ChannelModeBody(BaseModel):
+    multichannel: bool
+
+
+def _limit(source: Source) -> int:
+    return source.max_channels or pipelines.MULTI_DEFAULT_CHANNELS
+
+
+def _multi_capable(target: Target | None) -> bool:
+    return target is not None and target.kind == "audio" and target.modulation in pipelines.MULTI_MODES
+
+
+@router.put("/sources/{source_id}/channel-mode")
+def set_channel_mode(source_id: int, body: ChannelModeBody, request: Request, user: User = Depends(require("assign")), db=Depends(get_db)):
+    """Single channel (rtl_fm) or multi-channel. Back to single keeps only the first channel."""
+    ctx = ctx_of(request)
+    source = db.get(Source, source_id)
+    if source is None:
+        raise HTTPException(404, "Source not found")
+    _check_lock(ctx, request, user, _base_for(db, source_id))
+    bases = _bases_for(db, source_id)
+    removed = []
+    if body.multichannel:
+        odd = [db.get(Target, r.target_id) for r in bases if not _multi_capable(db.get(Target, r.target_id))]
+        if odd:
+            raise HTTPException(409, f"Multi-channel records NFM, FM and AM targets only, and this SDR has {odd[0].name if odd[0] else 'another target'}. Clear its assignment first.")
+    else:
+        for recorder in bases[1:]:
+            removed.append(recorder.name)
+            db.delete(recorder)
+    source.multichannel = body.multichannel or None
+    db.commit()
+    ctx.audit("source.channel_mode", user=user, ip=ip_of(request), target=source.name,
+              details={"multichannel": body.multichannel, "removed": removed or None})
+    ctx.kick()
+    return {"detail": "Multi-channel" if body.multichannel else "Single channel", "removed": removed}
+
+
+class ChannelBody(BaseModel):
+    target_id: int
+
+
+@router.post("/sources/{source_id}/channels")
+def add_channel(source_id: int, body: ChannelBody, request: Request, user: User = Depends(require("assign")), db=Depends(get_db)):
+    ctx = ctx_of(request)
+    source, target = db.get(Source, source_id), db.get(Target, body.target_id)
+    if source is None or target is None:
+        raise HTTPException(404, "Source or target not found")
+    if not source.multichannel:
+        raise HTTPException(409, "Switch this SDR to multi-channel first.")
+    _check_lock(ctx, request, user, _base_for(db, source_id))
+    if not _multi_capable(target):
+        raise HTTPException(422, "Multi-channel records NFM, FM and AM targets only.")
+    bases = _bases_for(db, source_id)
+    if any(r.target_id == target.id for r in bases):
+        raise HTTPException(409, f"{target.name} is already a channel on {source.name}.")
+    targets = [db.get(Target, r.target_id) for r in bases] + [target]
+    problem = pipelines.multi_problem([(t.frequency_hz, t.modulation) for t in targets if t is not None], _limit(source))
+    if problem:
+        raise HTTPException(422, problem)
+    db.add(Recorder(name=f"{source.name}: {target.name}", source_id=source.id, target_id=target.id,
+                    assigned_by=user.email, assigned_at=now(), locked=any(r.locked for r in bases) or None))
+    db.commit()
+    ctx.audit("source.channel_added", user=user, ip=ip_of(request), target=source.name, details={"target": target.name})
+    ctx.kick()
+    return {"detail": "Channel added", "warning": _warnings(db, source, target)}
+
+
+@router.get("/sources/{source_id}/channel-suggestions")
+def channel_suggestions(source_id: int, user: User = Depends(require("assign")), db=Depends(get_db)):
+    """Voice targets that would fit alongside this SDR's channels, nearest the middle first."""
+    source = db.get(Source, source_id)
+    if source is None:
+        raise HTTPException(404, "Source not found")
+    if not source.multichannel:
+        return []
+    current = [db.get(Target, r.target_id) for r in _bases_for(db, source_id)]
+    current = [t for t in current if t is not None]
+    taken = {t.id for t in current}
+    pairs = [(t.frequency_hz, t.modulation) for t in current]
+    middle = (sum(hz for hz, _ in pairs) / len(pairs)) if pairs else None
+    found = []
+    for target in db.scalars(select(Target).where(Target.kind == "audio")):
+        if target.id in taken or not _multi_capable(target):
+            continue
+        if pairs and pipelines.multi_problem(pairs + [(target.frequency_hz, target.modulation)], _limit(source)):
+            continue
+        found.append(target)
+    if middle is None:
+        return []  # with no channels yet, everything fits: nothing to suggest
+    found.sort(key=lambda t: abs(t.frequency_hz - middle))
+    return [{"id": t.id, "name": t.name, "frequency_hz": t.frequency_hz, "modulation": t.modulation,
+             "warning": _warnings(db, source, t)} for t in found[:20]]
+
+
+@router.delete("/sources/{source_id}/channels/{target_id}")
+def remove_channel(source_id: int, target_id: int, request: Request, user: User = Depends(require("assign")), db=Depends(get_db)):
+    ctx = ctx_of(request)
+    source = db.get(Source, source_id)
+    if source is None:
+        raise HTTPException(404, "Source not found")
+    _check_lock(ctx, request, user, _base_for(db, source_id))
+    found = [r for r in _bases_for(db, source_id) if r.target_id == target_id]
+    if not found:
+        raise HTTPException(404, "That target isn't a channel on this SDR.")
+    for recorder in found:
+        db.delete(recorder)
+    db.commit()
+    ctx.audit("source.channel_removed", user=user, ip=ip_of(request), target=source.name, details={"target": found[0].name})
+    ctx.kick()
+    return {"detail": "Channel removed"}
 
 
 # --- noise measurement and saved profiles -----------------------------------
@@ -757,10 +998,32 @@ async def detect_stick(body: DetectBody, request: Request, admin: User = Depends
         raise HTTPException(409, str(exc)) from None
 
 
+@router.post("/sources/benchmark")
+async def benchmark_machine(body: DetectBody, request: Request, admin: User = Depends(admin_user), db=Depends(get_db)):
+    """How many multi-channel channels the machine an SDR is plugged into can handle. Nothing pauses."""
+    ctx = ctx_of(request)
+    node = db.get(Node, body.node_id or ctx.local_node_id)
+    if node is None or node.status != "active" or body.serial not in (node.serials or []):
+        raise HTTPException(404, "That SDR isn't configured on that node")
+    if not ctx.node_online(node):
+        raise HTTPException(409, "That node is offline.")
+    key = f"measure:{admin.id}"
+    if ctx.limiter.blocked(key, MEASURE_LIMIT, MEASURE_WINDOW):
+        raise HTTPException(429, "Too many measurements. Try again later.")
+    ctx.limiter.hit(key, MEASURE_WINDOW)
+    db.commit()  # ends the read transaction: the check takes a second or two
+    ctx.audit("node.benchmarked", user=admin, ip=ip_of(request), target=node.name)
+    try:
+        return {**await ctx.measure(node, body.serial, {"op": "benchmark"}), "node_name": node.name}
+    except MeasureError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
 class ProfileBody(BaseModel):
-    squelch: int = Field(ge=0, le=100000)
+    """Squelch and noise in dB. A squelch of None is off."""
+    squelch: float | None = Field(ge=pipelines.SQUELCH_DB_MIN, le=pipelines.SQUELCH_DB_MAX)
     gain_db: float | None = Field(default=None, ge=0, le=60)
-    noise_level: float | None = Field(default=None, ge=0, le=100000)
+    noise_level: float | None = Field(default=None, ge=pipelines.SQUELCH_DB_MIN, le=pipelines.SQUELCH_DB_MAX)
 
 
 @router.put("/sources/{source_id}/profiles/{target_id}")
@@ -773,7 +1036,7 @@ def save_profile(source_id: int, target_id: int, body: ProfileBody, request: Req
     if profile is None:
         profile = SdrProfile(source_id=source_id, target_id=target_id)
         db.add(profile)
-    profile.squelch, profile.gain_db, profile.noise_level = body.squelch, body.gain_db, body.noise_level
+    profile.squelch_db, profile.gain_db, profile.noise_db = body.squelch, body.gain_db, body.noise_level
     profile.measured_at = time.time() if body.noise_level is not None else None
     profile.updated_by = user.email
     db.commit()
@@ -815,6 +1078,7 @@ class RecorderBody(BaseModel):
     once_start: str | None = Field(default=None, max_length=16)  # YYYY-MM-DDTHH:MM, in the master's time zone
     once_end: str | None = Field(default=None, max_length=16)
     on_end: str = "return"  # or "keep"
+    mode: str = Field(default="takeover", pattern="^(takeover|add)$")  # on a multi-channel SDR: add as a channel
 
 
 def _local_moment(ctx: Context, text: str | None, label: str) -> float:
@@ -859,6 +1123,7 @@ def _recorder_view(db, recorder: Recorder) -> dict:
         "schedule_end": recorder.schedule_end, "assigned_by": recorder.assigned_by,
         "repeat": "once" if recorder.once_start is not None else "weekly",
         "once_start": recorder.once_start, "once_end": recorder.once_end, "on_end": recorder.on_end or "return",
+        "mode": recorder.schedule_mode or "takeover",
         "finished": recorder.once_end is not None and recorder.once_end <= time.time(),
         "running": recorder.active_since is not None,
     }
@@ -894,11 +1159,27 @@ def _save_recorder(ctx, request, user, db, body: RecorderBody, recorder: Recorde
         recorder.schedule_start, recorder.schedule_end = body.schedule_start, body.schedule_end
     recorder.once_start, recorder.once_end = once_start, once_end
     recorder.on_end = body.on_end
+    recorder.schedule_mode = "add" if body.mode == "add" else None
     recorder.assigned_by = user.email
     db.commit()
     ctx.audit("recorder.saved", user=user, ip=ip_of(request), target=recorder.name)
     ctx.kick()
-    return {**_recorder_view(db, recorder), "warning": _warnings(db, source, target)}
+    found = [w for w in (_warnings(db, source, target), _add_warning(db, source, target, body.mode)) if w]
+    return {**_recorder_view(db, recorder), "warning": " ".join(found) or None}
+
+
+def _add_warning(db, source: Source, target: Target, mode: str) -> str | None:
+    """Why a schedule set to add a channel will take its SDR over instead, as things stand."""
+    if mode != "add":
+        return None
+    if not source.multichannel:
+        return f"{source.name} is single channel, so this schedule takes it over."
+    if not _multi_capable(target):
+        return f"Multi-channel records NFM, FM and AM targets only, so {target.name} takes {source.name} over."
+    current = [db.get(Target, r.target_id) for r in _bases_for(db, source.id)]
+    pairs = [(t.frequency_hz, t.modulation) for t in current if t is not None and t.id != target.id]
+    problem = pipelines.multi_problem(pairs + [(target.frequency_hz, target.modulation)], _limit(source))
+    return f"It doesn't fit alongside {source.name}'s channels now, so while it runs it takes the SDR over. {problem}" if problem else None
 
 
 @router.post("/recorders", status_code=201)
@@ -938,12 +1219,16 @@ def delete_recorder(recorder_id: int, request: Request,
 
 # --- live audio ------------------------------------------------------------
 @router.get("/live/{source_id}")
-async def live_audio(source_id: int, request: Request, user: User = Depends(require("listen_live")), db=Depends(get_db)):
+async def live_audio(source_id: int, request: Request, target_id: int | None = None,
+                     user: User = Depends(require("listen_live")), db=Depends(get_db)):
+    """One SDR's live audio, or with target_id one channel of a multi-channel SDR."""
     ctx = ctx_of(request)
     source = db.get(Source, source_id)
     if source is None:
         raise HTTPException(404, "Source not found")
-    key = ctx.live_key(source.node_id, source.serial)
+    if target_id is not None and not any(r.target_id == target_id for r in _bases_for(db, source_id)):
+        raise HTTPException(404, "That target isn't a channel on this SDR.")
+    key = ctx.live_key(source.node_id, source.serial, target_id)
     db.close()  # don't pin a database connection for the length of the stream
     if sum(_live_counts.values()) >= LIVE_MAX_TOTAL or _live_counts.get(user.id, 0) >= LIVE_MAX_PER_USER:
         raise HTTPException(429, "Too many live streams open")
@@ -952,12 +1237,22 @@ async def live_audio(source_id: int, request: Request, user: User = Depends(requ
     ctx.audit("live.started", user=user, ip=ip_of(request), target=source.name)
 
     async def stream():
+        recheck_at = time.time() + 15
         try:
             while True:
                 try:
                     yield await aio.wait_for(queue.get(), 15)
                 except asyncio.TimeoutError:
                     if await request.is_disconnected():
+                        return
+                if time.time() >= recheck_at:
+                    recheck_at = time.time() + 15
+                    # A disabled account, a signed-out session or a removed permission
+                    # ends a stream that was already open when it changed.
+                    with ctx.db() as session:
+                        found = _current_session(request, session)
+                        allowed = found is not None and "listen_live" in effective_permissions(found[0])
+                    if not allowed:
                         return
         finally:
             _live_counts[user.id] -= 1
@@ -971,14 +1266,22 @@ async def live_audio(source_id: int, request: Request, user: User = Depends(requ
 
 
 # --- maps ------------------------------------------------------------------
+# readsb's aircraft.json calls a UAT (978 MHz) target's address type adsr_*: an ADS-R
+# rebroadcast of a message originally sent over another link, and UAT is that link.
+UAT_ADDRESS_TYPES = frozenset({"adsr_icao", "adsr_other"})
+
+
 @router.get("/maps/{kind}")
 def map_tracks(kind: str, request: Request, _user: User = Depends(require("maps")), db=Depends(get_db)):
     if kind not in ("adsb", "ais"):
         raise HTTPException(404, "Unknown map")
     ctx = ctx_of(request)
-    items = ctx.current_tracks(kind)
+    sources = list(db.scalars(select(Source).order_by(Source.name)))
+    names = {(source.node_id, source.serial): source.name for source in sources}
+    items = ctx.current_tracks(kind, names)
     if kind == "adsb":
-        items = [{**item, "trail": ctx.trails.get(item.get("hex"))} for item in annotate_aircraft(request, db, items)]
+        items = [{**item, "band": "978" if str(item.get("type") or "") in UAT_ADDRESS_TYPES else "1090",
+                  "trail": ctx.trails.get(item.get("hex"))} for item in annotate_aircraft(request, db, items)]
     # "emergency" on the map means a confirmed one. readsb's own field of that name ("none" for most aircraft) is replaced.
     active = ctx.emergencies.active(kind)
     items = [{**{k: v for k, v in item.items() if k != "emergency"},
@@ -986,7 +1289,9 @@ def map_tracks(kind: str, request: Request, _user: User = Depends(require("maps"
              for item in items]
     winners = schedule.resolve(list(db.scalars(select(Recorder))), datetime.now(ctx.cfg.tz))
     receivers = []
-    for source in db.scalars(select(Source).where(Source.lat.is_not(None), Source.lon.is_not(None)).order_by(Source.name)):
+    for source in sources:
+        if source.lat is None or source.lon is None:
+            continue
         active = winners.get(source.id)
         target = db.get(Target, active.target_id) if active else None
         record = ctx.coverage().get(str(source.id))

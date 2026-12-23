@@ -32,7 +32,7 @@
   async function poll() {
     if (!player.on || !chosen.length || document.hidden) return;
     try {
-      const reply = await api(`recordings?targets=${chosen.join(',')}&ended_after=${player.since - 1}&limit=50`);
+      const reply = await api(`recordings?targets=${chosen.join(',')}&ended_after=${player.since - 1}&data_only=false&limit=50`);
       player.offer(reply.items);
       error = '';
     } catch (failure) {
@@ -64,7 +64,7 @@
 </script>
 
 <h1>Scanner</h1>
-<p class="small">New calls from the channels you choose play one after another as they finish. Hold stays on the channel that's playing; Skip moves on.</p>
+<p class="small">New calls from these channels play as they finish.</p>
 {#if error}<div class="err" role="alert">{error}</div>{/if}
 
 <NowPlaying {player} />

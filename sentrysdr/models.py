@@ -7,7 +7,7 @@ from pathlib import Path
 
 from sqlalchemy import JSON, ForeignKey, Index, String, create_engine, event, inspect, text, UniqueConstraint
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 
 class Base(DeclarativeBase):
@@ -49,6 +49,8 @@ class User(Base):
     # Aircraft and ship emergencies: which codes (None = the defaults), how far away (None = anywhere), and email.
     emergency_codes: Mapped[list | None] = mapped_column(JSON, nullable=True)
     emergency_km: Mapped[int | None] = mapped_column(nullable=True)
+    # How this user arranges the Sources page: order, groups, which groups are collapsed. Theirs alone.
+    source_layout: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     email_emergencies: Mapped[bool | None] = mapped_column(nullable=True)
 
 
@@ -101,6 +103,13 @@ class Node(Base):
     version: Mapped[str | None] = mapped_column(String(32), nullable=True)  # as the node reported it
     build: Mapped[str | None] = mapped_column(String(16), nullable=True)
     quiet_offline: Mapped[bool | None] = mapped_column(nullable=True)  # known to be offline at times: no warning
+    # A revoked node an admin removed from the list. The row stays: its SDR entries refer to it.
+    hidden: Mapped[bool | None] = mapped_column(nullable=True)
+    # A master-to-master peer (phase 1, feed-only): it shares its sources with us; we never
+    # push desired state, restarts, measures or tuner commands back at it.
+    is_peer: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
+    # The link-level grants the peer sent in its hello: {"tracks", "listen", "calls"} -> bool.
+    grants: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class Source(Base):
@@ -131,7 +140,36 @@ class Source(Base):
     lon: Mapped[float | None] = mapped_column(nullable=True)
     alt_m: Mapped[float | None] = mapped_column(nullable=True)
     quiet_offline: Mapped[bool | None] = mapped_column(nullable=True)  # no warning while its stick is unplugged
+    # Multi-channel: several voice targets at once, each a base recorder. Otherwise one target, through rtl_fm.
+    multichannel: Mapped[bool | None] = mapped_column(nullable=True)
+    max_channels: Mapped[int | None] = mapped_column(nullable=True)  # None: pipelines.MULTI_DEFAULT_CHANNELS
+    # On a peer's shared source: what the manifest said, {"kind", "modulation", "frequency_hz"}.
+    peer_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     __table_args__ = (Index("uq_source_node_serial", "node_id", "serial", unique=True),)
+
+
+class PeerLink(Base):
+    """One master-to-master peer link. Both ends are SentrySDR masters; one codebase
+    serves both roles, so the row means different things on each side of the link.
+
+    On the receiver (A, whose admin route made it): node_id is the peer's Node row and
+    key_hash the shown-once key's hash. On the sharer (B, which dials out): url and key
+    say where to dial and with what, shares its own serials, grants what it sends.
+    enabled False means revoked on A, switched off on B. Grants: {"tracks","listen","calls"}.
+    """
+    __tablename__ = "peer_links"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    node_id: Mapped[int | None] = mapped_column(nullable=True)  # A: the Node row this link fronts
+    url: Mapped[str | None] = mapped_column(String(500), nullable=True)  # B: A's address
+    key: Mapped[str | None] = mapped_column(String(64), nullable=True)  # B: the raw key, like the slave keeps its node key
+    key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)  # A: hash of the key
+    shares: Mapped[list | None] = mapped_column(JSON, nullable=True)  # B: the serials shared with A
+    grants: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    last_error: Mapped[str] = mapped_column(String(500), default="")
+    last_seen: Mapped[float | None] = mapped_column(nullable=True)
+    created_at: Mapped[float] = mapped_column(default=now)
 
 
 ANTENNA_UNITS = ("in", "ft", "cm", "m")
@@ -156,29 +194,83 @@ class Target(Base):
     kind: Mapped[str] = mapped_column(String(8), default="audio")  # audio|adsb|ais
     frequency_hz: Mapped[int] = mapped_column()
     modulation: Mapped[str] = mapped_column(String(12), default="nfm")
-    squelch: Mapped[int] = mapped_column(default=50)  # 0 = continuous recording
+    description: Mapped[str | None] = mapped_column(String(500), nullable=True)  # what the channel is used for
+    # Retired: rtl_fm's own squelch scale. Converted to squelch_db on upgrade, then left at 0.
+    squelch: Mapped[int] = mapped_column(default=0)
+    # dB, as the web tuner shows it. None = off: continuous recording.
+    squelch_db: Mapped[float | None] = mapped_column(nullable=True)
     volume_db: Mapped[float | None] = mapped_column(nullable=True)  # applied to the audio
+    tone_filter: Mapped[str | None] = mapped_column(String(8), nullable=True)  # pipelines.TONE_FILTERS; None is off
+    tone_squelch: Mapped[str | None] = mapped_column(String(12), nullable=True)  # subaudible.clean_rule; None is off
+    level_calls: Mapped[bool | None] = mapped_column(nullable=True)  # even out each call's level: pipelines.call_level_gain
+    decode_tone_outs: Mapped[bool | None] = mapped_column(nullable=True)  # find QC2 and long-tone pages: toneouts.Detector
+    decode_mdc: Mapped[bool | None] = mapped_column(nullable=True)  # find MDC1200 unit ID bursts
+    decode_ge_star: Mapped[bool | None] = mapped_column(nullable=True)  # find GE-Star unit ID bursts
+    ge_star_format: Mapped[str | None] = mapped_column(String(1), nullable=True)  # GE-Star format A-P
+    tone_table_id: Mapped[int | None] = mapped_column(ForeignKey("tone_tables.id"), nullable=True)  # which tone table names its pages; None is the default table
+    tone_table: Mapped["ToneTable | None"] = relationship()
     clearcut_enabled: Mapped[bool] = mapped_column(default=False)
+    # Retired: the ClearCut and RDIO system IDs, typed on each target. Now an UploadSystem each.
     clearcut_system: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    clearcut_system_ref: Mapped[int | None] = mapped_column(nullable=True)  # UploadSystem.id
     clearcut_id: Mapped[int | None] = mapped_column(nullable=True)  # talkgroup number
     rdio_enabled: Mapped[bool] = mapped_column(default=False)
-    rdio_system: Mapped[int | None] = mapped_column(nullable=True)
+    rdio_system: Mapped[int | None] = mapped_column(nullable=True)  # retired, as clearcut_system
+    rdio_system_ref: Mapped[int | None] = mapped_column(nullable=True)  # UploadSystem.id
     rdio_talkgroup: Mapped[int | None] = mapped_column(nullable=True)
     broadcastify_enabled: Mapped[bool | None] = mapped_column(nullable=True)
-    broadcastify_system_ref: Mapped[int | None] = mapped_column(nullable=True)  # BroadcastifySystem.id
+    broadcastify_system_ref: Mapped[int | None] = mapped_column(nullable=True)  # UploadSystem.id
     broadcastify_slot: Mapped[int | None] = mapped_column(nullable=True)  # the node's frequency slot
     acars_channels: Mapped[list | None] = mapped_column(JSON, nullable=True)  # Hz; frequency_hz is the lowest
     airframes_enabled: Mapped[bool | None] = mapped_column(nullable=True)  # feed messages to airframes.io
     feeds: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # ADS-B and AIS sharing, see feeds.clean
 
 
-class BroadcastifySystem(Base):
-    """One Broadcastify Calls node. Its API key is sealed and never leaves the server."""
+class ToneTable(Base):
+    """A named group of tone-out rows. Slaves in different places have different QC2 plans,
+    so each target that decodes tone-outs picks the table that applies to it."""
+    __tablename__ = "tone_tables"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    is_default: Mapped[bool] = mapped_column(default=False)
+
+
+class ToneOut(Base):
+    """A page the master names: a station's or group's A and B tones, or one long tone (b_hz None)."""
+    __tablename__ = "tone_outs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    table_id: Mapped[int] = mapped_column(ForeignKey("tone_tables.id"))  # which named table this row is in
+    name: Mapped[str] = mapped_column(String(120))
+    a_hz: Mapped[float] = mapped_column()
+    b_hz: Mapped[float | None] = mapped_column(nullable=True)
+    notes: Mapped[str] = mapped_column(String(300), default="")
+
+
+UPLOAD_SERVICES = ("broadcastify", "clearcut", "rdio")
+
+
+class UploadSystem(Base):
+    """One system on an upload service: a Broadcastify Calls node, a ClearCut system or an
+    RDIO Scanner system. Its API key is sealed and never leaves the server.
+
+    The table is named for Broadcastify, which had systems first.
+    """
     __tablename__ = "broadcastify_systems"
     id: Mapped[int] = mapped_column(primary_key=True)
+    service: Mapped[str | None] = mapped_column(String(16), nullable=True)  # UPLOAD_SERVICES; None is broadcastify
     name: Mapped[str] = mapped_column(String(120))
-    system_id: Mapped[int] = mapped_column()
-    api_key_sealed: Mapped[str] = mapped_column(String(2000))
+    system_id: Mapped[int] = mapped_column()  # Broadcastify's and RDIO's number; 0 for ClearCut
+    code: Mapped[str | None] = mapped_column(String(64), nullable=True)  # ClearCut's system ID, such as us-ny-monroe
+    api_key_sealed: Mapped[str] = mapped_column(String(2000))  # empty when moved from settings without a key
+
+    @property
+    def kind(self) -> str:
+        return self.service or "broadcastify"
+
+    @property
+    def label(self) -> str | int:
+        """The service's own ID for the system: ClearCut's is text, the others' a number."""
+        return (self.code or "") if self.kind == "clearcut" else self.system_id
 
 
 class SdrProfile(Base):
@@ -191,9 +283,11 @@ class SdrProfile(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     source_id: Mapped[int] = mapped_column(ForeignKey("sources.id", ondelete="CASCADE"), index=True)
     target_id: Mapped[int] = mapped_column(ForeignKey("targets.id", ondelete="CASCADE"), index=True)
-    squelch: Mapped[int] = mapped_column()
+    squelch: Mapped[int] = mapped_column(default=0)  # retired, as Target.squelch
+    squelch_db: Mapped[float | None] = mapped_column(nullable=True)  # None = off
     gain_db: Mapped[float | None] = mapped_column(nullable=True)  # None = tuner AGC
-    noise_level: Mapped[float | None] = mapped_column(nullable=True)
+    noise_level: Mapped[float | None] = mapped_column(nullable=True)  # retired: rtl_fm's scale
+    noise_db: Mapped[float | None] = mapped_column(nullable=True)  # typical noise when measured
     measured_at: Mapped[float | None] = mapped_column(nullable=True)
     updated_by: Mapped[str] = mapped_column(String(320), default="")
     __table_args__ = (Index("uq_profile_source_target", "source_id", "target_id", unique=True),)
@@ -215,6 +309,8 @@ class Recorder(Base):
     once_start: Mapped[float | None] = mapped_column(nullable=True)
     once_end: Mapped[float | None] = mapped_column(nullable=True)
     on_end: Mapped[str | None] = mapped_column(String(8), nullable=True)  # "keep": the target stays assigned afterwards
+    # On a multi-channel SDR: "add" joins its channels for the window if it fits. None takes the SDR over.
+    schedule_mode: Mapped[str | None] = mapped_column(String(8), nullable=True)
     active_since: Mapped[float | None] = mapped_column(nullable=True)  # set while this schedule controls its source
     assigned_by: Mapped[str] = mapped_column(String(254), default="")
     assigned_at: Mapped[float] = mapped_column(default=now)
@@ -234,12 +330,20 @@ class Recording(Base):
     frequency_hz: Mapped[int] = mapped_column(default=0, index=True)
     modulation: Mapped[str] = mapped_column(String(12), default="")
     started_at: Mapped[float] = mapped_column(index=True)
-    ended_at: Mapped[float] = mapped_column()
+    ended_at: Mapped[float] = mapped_column(index=True)  # Scanner polls filter+sort on it
     duration: Mapped[float] = mapped_column()
     rel_path: Mapped[str] = mapped_column(String(255))
     size_bytes: Mapped[int] = mapped_column(default=0)
     protected: Mapped[bool] = mapped_column(default=False, index=True)
     transcript: Mapped[str | None] = mapped_column(nullable=True)
+    tone: Mapped[str | None] = mapped_column(String(16), nullable=True)  # the CTCSS tone or DCS code heard, as subaudible.label
+    # Pages heard in the call, named from the Tone-outs table when it was stored: [{a, b, at, id, name}].
+    tone_outs: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # A decoded data packet, not a voice call: no audio file, no uploads. data_note is
+    # the decoder's message (site identity, synchronization broadcast, and so on).
+    data_only: Mapped[bool | None] = mapped_column(nullable=True)
+    data_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    unit_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # P25 source/unit ID
     # Snapshots, so transcripts can still be found after the target is deleted.
     clearcut_system: Mapped[str | None] = mapped_column(String(64), nullable=True)
     clearcut_talkgroup: Mapped[int | None] = mapped_column(nullable=True)
@@ -293,9 +397,9 @@ class UserWatch(Base):
     __tablename__ = "user_watches"
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    kind: Mapped[str] = mapped_column(String(8))  # channel|aircraft
+    kind: Mapped[str] = mapped_column(String(8))  # channel|aircraft|toneout
     target_id: Mapped[int | None] = mapped_column(ForeignKey("targets.id", ondelete="CASCADE"), nullable=True)
-    value: Mapped[str] = mapped_column(String(16), default="")  # a registration or flight, for aircraft
+    value: Mapped[str] = mapped_column(String(16), default="")  # a registration or flight; a tone-out's id, or "any"
     created_at: Mapped[float] = mapped_column(default=now)
 
 
@@ -387,6 +491,36 @@ class UploadJob(Base):
     next_attempt_at: Mapped[float] = mapped_column(default=now)
     last_error: Mapped[str] = mapped_column(String(500), default="")
     failed_at: Mapped[float | None] = mapped_column(nullable=True)  # when it gave up, for acknowledging failures
+    completed_at: Mapped[float | None] = mapped_column(nullable=True)  # when it finished (done), for upload activity
+
+
+class KeepAliveSchedule(Base):
+    """A fake Broadcastify call sent after a target has had no Broadcastify upload for a while."""
+    __tablename__ = "keepalive_schedules"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    target_id: Mapped[int] = mapped_column(ForeignKey("targets.id", ondelete="CASCADE"), unique=True, index=True)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    interval_seconds: Mapped[int] = mapped_column()
+    audio_rel_path: Mapped[str] = mapped_column(String(255), default="")
+    audio_name: Mapped[str] = mapped_column(String(255), default="")
+    audio_duration: Mapped[float] = mapped_column(default=0.0)
+    audio_size: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[float] = mapped_column(default=now)
+    updated_at: Mapped[float] = mapped_column(default=now)
+    last_sent_at: Mapped[float | None] = mapped_column(nullable=True)
+    next_attempt_at: Mapped[float] = mapped_column(default=0.0)
+    last_error: Mapped[str] = mapped_column(String(500), default="")
+
+
+class KeepAliveFire(Base):
+    """One keep-alive attempt, scheduled or manual, for the admin log."""
+    __tablename__ = "keepalive_fires"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    schedule_id: Mapped[int] = mapped_column(ForeignKey("keepalive_schedules.id", ondelete="CASCADE"), index=True)
+    at: Mapped[float] = mapped_column(default=now, index=True)
+    trigger: Mapped[str] = mapped_column(String(12))  # auto|manual
+    status: Mapped[str] = mapped_column(String(12))  # sent|failed
+    detail: Mapped[str] = mapped_column(String(500), default="")
 
 
 class Setting(Base):
@@ -405,6 +539,39 @@ def _add_missing_columns(engine) -> None:
                 if column.name not in existing:
                     kind = column.type.compile(dialect=engine.dialect)
                     connection.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {kind}'))
+
+
+def _add_missing_indexes(engine) -> None:
+    """create_all only indexes tables it creates, so a server upgraded from an older version
+    has columns (some just added by _add_missing_columns) without their indexes. Diff the live
+    schema against the models and create whatever is missing."""
+    inspector = inspect(engine)
+    if set(inspector.get_table_names()) < {table.name for table in Base.metadata.sorted_tables}:
+        return  # create_all makes any whole table, indexes included; diff only pre-existing ones
+    with engine.begin() as connection:
+        for table in Base.metadata.sorted_tables:
+            live = [(set(index["column_names"]), bool(index["unique"])) for index in inspector.get_indexes(table.name)]
+            for index in table.indexes:
+                spec = ({column.name for column in index.columns}, bool(index.unique))
+                if spec in live:
+                    continue
+                columns = ", ".join(f'"{column.name}"' for column in index.columns)
+                connection.execute(text(
+                    f'CREATE INDEX IF NOT EXISTS "{index.name}" ON "{table.name}" ({columns})'))
+            # SQLite can't add a constraint to a live table; a unique index does the same job.
+            have = {tuple(constraint["column_names"]) for constraint in inspector.get_unique_constraints(table.name)}
+            for constraint in table.constraints:
+                if not isinstance(constraint, UniqueConstraint):
+                    continue
+                columns = tuple(column.name for column in constraint.columns)
+                if columns in have:
+                    continue
+                if any(spec[0] == set(columns) and spec[1] for spec in live):
+                    continue
+                name = f'uq_{table.name}_{"_".join(columns)}'
+                quoted = ", ".join(f'"{column}"' for column in columns)
+                connection.execute(text(
+                    f'CREATE UNIQUE INDEX IF NOT EXISTS "{name}" ON "{table.name}" ({quoted})'))
 
 
 def _retire_lock_passwords(engine) -> None:
@@ -446,6 +613,71 @@ def _convert_source_antennas(engine) -> None:
                 text("UPDATE sources SET antenna_id = :a, antenna = '', freq_min_hz = NULL, freq_max_hz = NULL WHERE id = :s"),
                 {"a": antenna_id, "s": source_id},
             )
+
+
+def _convert_squelch_to_db(engine) -> None:
+    """Squelch and noise used to be on rtl_fm's own scale, which differs between modes. Make them dB.
+
+    Each converted row has its old value set to 0 (or NULL), so this runs once per row.
+    """
+    from .pipelines import level_to_db, measure_rate
+    with engine.begin() as connection:
+        rows = connection.execute(text("SELECT id, kind, modulation, squelch FROM targets WHERE squelch != 0")).all()
+        for target_id, kind, modulation, squelch in rows:
+            db = level_to_db(squelch, measure_rate(modulation)) if kind == "audio" else None
+            connection.execute(text("UPDATE targets SET squelch_db = :d, squelch = 0 WHERE id = :t"), {"d": db, "t": target_id})
+        rows = connection.execute(text(
+            "SELECT p.id, t.modulation, p.squelch, p.noise_level FROM sdr_profiles p JOIN targets t ON t.id = p.target_id "
+            "WHERE p.squelch != 0 OR p.noise_level IS NOT NULL"
+        )).all()
+        for profile_id, modulation, squelch, noise in rows:
+            rate = measure_rate(modulation)
+            connection.execute(
+                text("UPDATE sdr_profiles SET squelch_db = :d, noise_db = :n, squelch = 0, noise_level = NULL WHERE id = :p"),
+                {"d": level_to_db(squelch, rate) if squelch else None, "n": None if noise is None else level_to_db(noise, rate), "p": profile_id},
+            )
+
+
+def _move_upload_keys_to_systems(engine) -> None:
+    """ClearCut and RDIO used to have one API key each, in settings, and a system ID typed on
+    each target. Make an upload system for each system ID in use, holding that key.
+
+    Each converted target has its old system ID set to NULL, so this runs once per target.
+    Keys are copied still sealed. The settings are removed, as nothing reads them now.
+    """
+    services = (("rdio", "rdio_system", "rdio_system_ref"), ("clearcut", "clearcut_system", "clearcut_system_ref"))
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE broadcastify_systems SET service = 'broadcastify' WHERE service IS NULL"))
+        sealed = dict(connection.execute(text(
+            "SELECT key, value FROM settings WHERE key IN ('rdio_api_key', 'clearcut_api_key')")).all())
+        for service, old, ref in services:
+            made: dict[str, int] = {}
+            rows = connection.execute(text(f"SELECT id, {old} FROM targets WHERE {old} IS NOT NULL AND {old} != ''")).all()
+            for target_id, value in rows:
+                value = str(value)
+                if value not in made:
+                    numbered = service == "rdio"
+                    made[value] = connection.execute(UploadSystem.__table__.insert().values(
+                        service=service, name=(f"RDIO system {value}" if numbered else f"ClearCut {value}")[:120],
+                        system_id=int(value) if numbered else 0, code=None if numbered else value[:64],
+                        api_key_sealed=sealed.get(f"{service}_api_key", ""),
+                    )).inserted_primary_key[0]
+                connection.execute(text(f"UPDATE targets SET {ref} = :r, {old} = NULL WHERE id = :t"),
+                                   {"r": made[value], "t": target_id})
+        connection.execute(text("DELETE FROM settings WHERE key IN ('rdio_api_key', 'clearcut_api_key')"))
+
+
+def _default_tone_filter(engine) -> None:
+    """De-emphasis (always on for NFM and FM) lifts a CTCSS tone about 10 dB, so a target without the
+    tone filter would hum louder than before. Targets from before the tone filter existed get Medium,
+    as new ones do. Once only: a marker in settings, so turning it off later sticks.
+    """
+    with engine.begin() as connection:
+        if connection.execute(text("SELECT 1 FROM settings WHERE key = 'tone_filter_defaulted'")).first():
+            return
+        connection.execute(text("UPDATE targets SET tone_filter = 'medium' WHERE tone_filter IS NULL AND kind = 'audio' "
+                                "AND modulation IN ('nfm', 'fm')"))
+        connection.execute(text("INSERT INTO settings (key, value) VALUES ('tone_filter_defaulted', '1')"))
 
 
 def _drop_retired_uses(engine) -> None:
@@ -492,6 +724,17 @@ def _fill_rtl_tcp_ports(engine) -> None:
                 connection.execute(text("UPDATE sources SET rtl_tcp_port = :p WHERE id = :s"), {"p": port, "s": source_id})
 
 
+def _make_default_tone_table(engine) -> None:
+    """Tone-out rows are now grouped into named tables. Each server gets one default table,
+    and its pre-upgrade tone-out rows all land there. Runs once: existing defaults are kept."""
+    with engine.begin() as connection:
+        default_id = connection.execute(text("SELECT id FROM tone_tables WHERE is_default")).scalar()
+        if default_id is None:
+            default_id = connection.execute(
+                ToneTable.__table__.insert().values(name="Default", is_default=True)).inserted_primary_key[0]
+        connection.execute(text("UPDATE tone_outs SET table_id = :t WHERE table_id IS NULL"), {"t": default_id})
+
+
 def make_session_factory(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(
@@ -513,9 +756,14 @@ def make_session_factory(db_path: Path):
     _add_missing_columns(engine)
     _retire_lock_passwords(engine)
     _convert_source_antennas(engine)
+    _convert_squelch_to_db(engine)
+    _move_upload_keys_to_systems(engine)
+    _default_tone_filter(engine)
     _drop_retired_uses(engine)
     _fill_feeder_uuids(engine)
     _fill_rtl_tcp_ports(engine)
+    _make_default_tone_table(engine)
+    _add_missing_indexes(engine)
     try:
         db_path.chmod(0o600)
     except OSError:
