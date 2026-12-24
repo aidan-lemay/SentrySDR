@@ -343,7 +343,8 @@ class Recording(Base):
     # the decoder's message (site identity, synchronization broadcast, and so on).
     data_only: Mapped[bool | None] = mapped_column(nullable=True)
     data_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    unit_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # P25 source/unit ID
+    unit_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # first source/unit ID
+    unit_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)  # every distinct source/unit ID heard
     # Snapshots, so transcripts can still be found after the target is deleted.
     clearcut_system: Mapped[str | None] = mapped_column(String(64), nullable=True)
     clearcut_talkgroup: Mapped[int | None] = mapped_column(nullable=True)

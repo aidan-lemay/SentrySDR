@@ -1,18 +1,20 @@
 """Analog in-band unit IDs: Motorola MDC1200 and GE-Star.
 
-Both are short data bursts at the start or end of an analog FM call. The detector keeps
-only the first and last second of the call's audio and scans those when the call ends.
-A target with both formats off builds no detector and costs nothing.
+Both are short data bursts in an analog FM call. The detector spools the call's audio
+and scans it in overlapping blocks when the call ends, returning every distinct unit ID
+heard. A target with both formats off builds no detector and costs nothing.
 """
 from __future__ import annotations
 
 import math
 import sys
+import tempfile
 from array import array
 
 RATE = 16_000
-WINDOW_SECONDS = 1.0
-WINDOW_BYTES = int(RATE * 2 * WINDOW_SECONDS)
+SCAN_BLOCK_SECONDS = 4.0
+SCAN_OVERLAP_SECONDS = 1.0
+SPOOL_MEMORY_BYTES = 2 * 1024 * 1024
 GE_STAR_FORMATS = tuple("ABCDEFGHIJKLMNOP")
 
 # MDC1200: 1200 baud, XOR-precoded 1200/1800 Hz FFSK.
@@ -92,14 +94,16 @@ def _mdc_payload(bits: list[int]) -> bytes | None:
     return bytes(data)
 
 
-def decode_mdc(samples) -> str | None:
-    """Find an MDC1200 frame in these 16 kHz samples and return its unit ID."""
+def decode_mdc_events(samples) -> list[tuple[float, str]]:
+    """Find every distinct MDC1200 frame in these 16 kHz samples, with its approximate time."""
     count = len(samples)
     if count < 80:
-        return None
+        return []
     p12r, p12i = _prefix(samples, _MDC1200)
     p18r, p18i = _prefix(samples, _MDC1800)
     max_bits = int(count / _MDC_PERIOD) + 1
+    found: list[tuple[float, str]] = []
+    seen: set[str] = set()
     for offset in range(int(math.ceil(_MDC_PERIOD))):
         starts = [int(round(offset + k * _MDC_PERIOD)) for k in range(max_bits + 1)]
         for polarity in (0, 1):
@@ -134,8 +138,18 @@ def decode_mdc(samples) -> str | None:
                     continue
                 unit = (payload[2] << 8) | payload[3]
                 if unit:
-                    return str(unit)
-    return None
+                    ident = str(unit)
+                    if ident not in seen:
+                        seen.add(ident)
+                        found.append((round((offset + (index - 39) * _MDC_PERIOD) / RATE, 2), ident))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def decode_mdc(samples) -> str | None:
+    """Find an MDC1200 frame in these 16 kHz samples and return its unit ID."""
+    found = decode_mdc_events(samples)
+    return found[0][1] if found else None
 
 
 _GE_SYNC = (0, 1, 1, 1, 0)
@@ -180,13 +194,15 @@ def _ge_star_id(raw: int, t1: int, t2: int, s1: int, fmt: str) -> int | None:
     return value if 0 < value <= 16383 else None
 
 
-def decode_ge_star(samples, fmt: str = "B") -> str | None:
-    """Find a GE-Star burst in these 16 kHz samples and return its unit ID."""
+def decode_ge_star_events(samples, fmt: str = "B") -> list[tuple[float, str]]:
+    """Find every distinct GE-Star burst in these samples, with its approximate time."""
     count = len(samples)
     if count < 40:
-        return None
+        return []
     fmt = clean_ge_star_format(fmt)
     pre_r, pre_i = _prefix(samples, _GE1600)
+    found: list[tuple[float, str]] = []
+    seen: set[str] = set()
     for offset in range(40):
         for polarity in (0, 1):
             windows = []
@@ -221,11 +237,11 @@ def decode_ge_star(samples, fmt: str = "B") -> str | None:
                         id_bits = [1 - bit for bit in id_bits]
                     raw = int("".join(str(bit) for bit in id_bits), 2)
                     t1, t2, s1 = bits[pos + 16], bits[pos + 17], bits[pos + 18]
-                    found = _ge_star_id(raw, t1, t2, s1, fmt)
-                    if found is None:
+                    unit = _ge_star_id(raw, t1, t2, s1, fmt)
+                    if unit is None:
                         valid = False
                         break
-                    ids.append(found)
+                    ids.append(unit)
                     raws.append(raw)
                     data_halves.append(bits[pos + 16:pos + 32])
                 if not valid:
@@ -250,41 +266,70 @@ def decode_ge_star(samples, fmt: str = "B") -> str | None:
                     continue
                 for value in ids:
                     if ids.count(value) >= 2:
-                        return str(value)
-    return None
+                        ident = str(value)
+                        if ident not in seen:
+                            seen.add(ident)
+                            found.append((round((offset + at * 40) / RATE, 2), ident))
+                        break
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def decode_ge_star(samples, fmt: str = "B") -> str | None:
+    """Find a GE-Star burst in these 16 kHz samples and return its unit ID."""
+    found = decode_ge_star_events(samples, fmt)
+    return found[0][1] if found else None
 
 
 class Detector:
-    """Collects the first and last second of a call and decodes the enabled formats."""
+    """Spools one call's audio and decodes every distinct enabled unit ID at call end."""
 
     def __init__(self, mdc: bool = False, ge_star: bool = False, ge_star_format: str = "B"):
         self.mdc = bool(mdc)
         self.ge_star = bool(ge_star)
         self.ge_star_format = clean_ge_star_format(ge_star_format)
-        self.start = bytearray()
-        self.tail = bytearray()
+        self.audio = tempfile.SpooledTemporaryFile(max_size=SPOOL_MEMORY_BYTES) if self.mdc or self.ge_star else None
+        self.finished: list[str] | None = None
 
     def feed(self, chunk: bytes) -> None:
-        if not (self.mdc or self.ge_star) or not chunk:
+        if self.audio is None or self.finished is not None or not chunk:
             return
-        if len(self.start) < WINDOW_BYTES:
-            self.start.extend(chunk[:WINDOW_BYTES - len(self.start)])
-        self.tail.extend(chunk)
-        if len(self.tail) > WINDOW_BYTES:
-            del self.tail[:len(self.tail) - WINDOW_BYTES]
+        self.audio.write(chunk)
+
+    def finish_all(self) -> list[str]:
+        if self.audio is None:
+            return []
+        if self.finished is not None:
+            return list(self.finished)
+        block_samples = int(SCAN_BLOCK_SECONDS * RATE)
+        step_samples = block_samples - int(SCAN_OVERLAP_SECONDS * RATE)
+        found: dict[str, float] = {}
+        position = 0
+        while True:
+            self.audio.seek(position * 2)
+            raw = self.audio.read(block_samples * 2)
+            if len(raw) < 2:
+                break
+            samples = _samples(raw)
+            offset = position / RATE
+            if self.mdc:
+                for at, ident in decode_mdc_events(samples):
+                    when = offset + at
+                    if ident not in found or when < found[ident]:
+                        found[ident] = when
+            if self.ge_star:
+                for at, ident in decode_ge_star_events(samples, self.ge_star_format):
+                    when = offset + at
+                    if ident not in found or when < found[ident]:
+                        found[ident] = when
+            if len(samples) < block_samples:
+                break
+            position += step_samples
+        self.audio.close()
+        self.audio = None
+        self.finished = [ident for ident, _ in sorted(found.items(), key=lambda item: (item[1], item[0]))]
+        return list(self.finished)
 
     def finish(self) -> str | None:
-        if not (self.mdc or self.ge_star):
-            return None
-        buffers = (self.start,) if len(self.start) < WINDOW_BYTES else (self.start, self.tail)
-        for raw in buffers:
-            samples = _samples(raw)
-            if self.mdc:
-                found = decode_mdc(samples)
-                if found:
-                    return found
-            if self.ge_star:
-                found = decode_ge_star(samples, self.ge_star_format)
-                if found:
-                    return found
-        return None
+        found = self.finish_all()
+        return found[0] if found else None

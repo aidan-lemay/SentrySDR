@@ -23,7 +23,7 @@ from sqlalchemy import select
 from .. import BUILD_ID, __version__, aio, feeds, security, toneouts
 from ..config import SERIAL_RE
 from ..context import Context
-from ..engine import MeasureError, clean_unit_id
+from ..engine import MeasureError, clean_unit_ids
 from ..models import Node, PeerLink, Recorder, Source, Target, User
 from .deps import admin_user, ctx_of, get_db, ip_of
 
@@ -194,6 +194,7 @@ def clean_meta(raw: dict, node: Node, db) -> dict:
     try:
         call_id = str(uuid.UUID(str(raw["id"])))
         serial = str(raw["serial"])
+        unit_ids = clean_unit_ids(raw.get("unit_ids"), raw.get("unit_id"))
         meta = {
             "id": call_id, "serial": serial,
             "target_id": int(raw["target_id"]) if raw.get("target_id") is not None else None,
@@ -202,7 +203,8 @@ def clean_meta(raw: dict, node: Node, db) -> dict:
             "recorder_name": str(raw.get("recorder_name", ""))[:120],
             "frequency_hz": int(raw.get("frequency_hz", 0)),
             "modulation": str(raw.get("modulation", ""))[:12],
-            "unit_id": clean_unit_id(raw.get("unit_id")),
+            "unit_id": unit_ids[0] if unit_ids else None,
+            "unit_ids": unit_ids or None,
             "started_at": float(raw["started_at"]),
             "ended_at": float(raw["ended_at"]),
             "duration": float(raw["duration"]),

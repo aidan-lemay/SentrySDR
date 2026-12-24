@@ -336,7 +336,22 @@ async def test_analog_call_decodes_unit_id_when_enabled(tmp_path):
     writer.feed_signaling(samples)
     writer.write(b"\x00\x00" * 3200)  # 0.2 s of audio; enough for a call
     assert await writer.finish() is True
-    assert calls[0]["unit_id"] == "456"
+    assert calls[0]["unit_id"] == "456" and calls[0]["unit_ids"] == ["456"]
+
+
+async def test_analog_call_keeps_two_distinct_mdc_unit_ids(tmp_path):
+    samples = pcm(mdc_samples(24, offset=400, noise=200)) + pcm(mdc_samples(4369, offset=400, noise=200))
+    calls = []
+    cfg = make_config(tmp_path)
+
+    async def sink(meta, path):
+        calls.append(meta)
+
+    writer = engine.CallWriter(cfg, spec(modulation="nfm", mdc=True), "SER1", 16000, tmp_path, sink)
+    writer.feed_signaling(samples)
+    writer.write(b"\x00\x00" * 3200)
+    assert await writer.finish() is True
+    assert calls[0]["unit_id"] == "24" and calls[0]["unit_ids"] == ["24", "4369"]
 
 
 async def test_analog_call_decodes_ge_star_when_enabled(tmp_path):
@@ -352,7 +367,7 @@ async def test_analog_call_decodes_ge_star_when_enabled(tmp_path):
     writer.feed_signaling(samples)
     writer.write(b"\x00\x00" * 3200)
     assert await writer.finish() is True
-    assert calls[0]["unit_id"] == "12345"
+    assert calls[0]["unit_id"] == "12345" and calls[0]["unit_ids"] == ["12345"]
 
 
 async def test_engine_analog_call_decodes_mdc_unit_id(tmp_path):
@@ -365,7 +380,7 @@ async def test_engine_analog_call_decodes_mdc_unit_id(tmp_path):
     try:
         await sup.apply({"SER1": spec(modulation="nfm", mdc=True)})
         assert await wait_for(lambda: len(calls) == 1)
-        assert calls[0][0]["unit_id"] == "456"
+        assert calls[0][0]["unit_id"] == "456" and calls[0][0]["unit_ids"] == ["456"]
     finally:
         await sup.shutdown()
 

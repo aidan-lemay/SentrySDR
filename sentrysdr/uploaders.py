@@ -46,14 +46,27 @@ class UploadRejected(UploadError):
     """The destination refused this call for good, so retrying can't help."""
 
 
+def _unit_ids(recording) -> list[int]:
+    """Every distinct source/unit ID on the call, in first-heard order."""
+    raw = getattr(recording, "unit_ids", None)
+    values = list(raw) if isinstance(raw, (list, tuple)) else []
+    if not values:
+        values = [getattr(recording, "unit_id", None)]
+    found: list[int] = []
+    for value in values:
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            continue
+        if 0 < number <= 0xFFFFFF and number not in found:
+            found.append(number)
+    return found
+
+
 def _unit_id(recording) -> int | None:
-    """The call's P25 source/unit ID, when it has one."""
-    value = getattr(recording, "unit_id", None)
-    try:
-        number = int(str(value).strip())
-    except (TypeError, ValueError):
-        return None
-    return number if 0 < number <= 0xFFFFFF else None
+    """The call's primary source/unit ID, when it has one."""
+    found = _unit_ids(recording)
+    return found[0] if found else None
 
 
 def rdio_form(recording, target, system_id: int, api_key: str) -> dict[str, str]:
@@ -76,7 +89,7 @@ def clearcut_form(recording, target, api_key: str) -> dict[str, str]:
     equivalent here, so those fields stay 0. OTA aliases are optional there and are
     not sent. A call with no unit ID sends an empty source list.
     """
-    unit = _unit_id(recording)
+    units = _unit_ids(recording)
     return {
         "freq": str(recording.frequency_hz),
         "error_count": "0",
@@ -87,7 +100,10 @@ def clearcut_form(recording, target, api_key: str) -> dict[str, str]:
         "talkgroup_num": str(target.clearcut_id),
         "emergency": "0",
         "api_key": api_key,
-        "source_list": json.dumps([{"pos": 0, "src": unit, "time": int(recording.started_at)}]) if unit else "[]",
+        "source_list": json.dumps([
+            {"pos": index, "src": unit, "time": int(recording.started_at)}
+            for index, unit in enumerate(units)
+        ]),
     }
 
 
