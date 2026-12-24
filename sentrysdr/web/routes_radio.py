@@ -1321,11 +1321,14 @@ def _tar1090_dir(request: Request) -> Path:
 
 
 @router.get("/tar1090/{path:path}", include_in_schema=False)
-def tar1090_static(path: str, request: Request, _user: User = Depends(require("maps"))):
+def tar1090_static(path: str, request: Request, _user: User = Depends(require("maps")), db=Depends(get_db)):
     root = _tar1090_dir(request)
     if path.startswith("data/"):
-        return _tar1090_json(ctx_of(request), path.removeprefix("data/"))
+        body = _tar1090_json(ctx_of(request), path.removeprefix("data/"))
+        db.close()
+        return body
     candidate = (root / (path or "index.html")).resolve()
     if not candidate.is_relative_to(root) or not candidate.is_file():
         raise HTTPException(404, "Not found")
+    db.close()  # don't hold a pool connection while the browser fetches a map asset
     return FileResponse(candidate)

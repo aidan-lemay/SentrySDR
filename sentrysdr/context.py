@@ -1267,25 +1267,17 @@ class Context:
 
     def apply_retention(self, now: float | None = None) -> dict:
         now = now or time.time()
-        removed = {"recordings": 0, "audit": 0, "messages": 0, "over_size": 0}
+        removed = {"recordings": 0, "audit": 0, "messages": 0, "over_size": 0, "sessions": 0}
         message_days = int(self.get_setting("message_retention_days") or 0)
         recording_days = int(self.get_setting("recording_retention_days") or 0)
         audit_days = int(self.get_setting("audit_retention_days") or 0)
+        if recording_days > 0:
+            cutoff = now - recording_days * 86400
+            removed["recordings"] = self._delete_recordings(
+                Recording.started_at < cutoff, Recording.protected.is_(False))
         with self.db() as session:
-            if recording_days > 0:
-                cutoff = now - recording_days * 86400
-                for recording in session.scalars(
-                    select(Recording).where(Recording.started_at < cutoff, Recording.protected.is_(False))
-                ):
-                    path = self.recording_path(recording)
-                    if path:
-                        path.unlink(missing_ok=True)
-                    session.delete(recording)
-                    removed["recordings"] += 1
             removed["sessions"] = session.execute(delete(UserSession).where(UserSession.expires_at < now)).rowcount
             limit_gb = float(self.get_setting("recording_retention_gb") or 0)
-            if limit_gb > 0:
-                removed["over_size"] = self._trim_to_size(session, int(limit_gb * 1e9))
             if message_days > 0:
                 result = session.execute(delete(AcarsMessage).where(AcarsMessage.received_at < now - message_days * 86400))
                 removed["messages"] = result.rowcount
@@ -1294,29 +1286,57 @@ class Context:
             if audit_days > 0:
                 result = session.execute(delete(AuditLog).where(AuditLog.ts < now - audit_days * 86400))
                 removed["audit"] = result.rowcount
-                self._expire_audit_files(now - audit_days * 86400)
             session.commit()
+        if limit_gb > 0:
+            removed["over_size"] = self._trim_to_size(int(limit_gb * 1e9))
+        if audit_days > 0:
+            self._expire_audit_files(now - audit_days * 86400)
         return removed
 
-    def _trim_to_size(self, session, limit: int) -> int:
-        """Delete the oldest unprotected recordings until all of them fit in limit bytes."""
-        total = session.scalar(select(func.coalesce(func.sum(Recording.size_bytes), 0)))
+    def _delete_recordings(self, *conditions) -> int:
+        """Delete matching recordings in committed batches, unlinking audio after each commit."""
         removed = 0
-        while total > limit:
-            batch = list(session.scalars(select(Recording).where(Recording.protected.is_(False))
-                                         .order_by(Recording.started_at).limit(200)))
-            if not batch:
-                break  # only protected recordings are left
-            for recording in batch:
-                if total <= limit:
+        while True:
+            with self.db() as session:
+                batch = list(session.scalars(select(Recording).where(*conditions).limit(200)))
+                if not batch:
                     break
-                path = self.recording_path(recording)
+                paths = [self.recording_path(recording) for recording in batch]
+                session.execute(delete(Recording).where(Recording.id.in_([recording.id for recording in batch])))
+                session.commit()
+            removed += len(batch)
+            for path in paths:
                 if path:
                     path.unlink(missing_ok=True)
-                total -= recording.size_bytes or 0
-                session.delete(recording)
-                removed += 1
-            session.flush()
+        return removed
+
+    def _trim_to_size(self, limit: int) -> int:
+        """Delete the oldest unprotected recordings until all of them fit in limit bytes."""
+        total = self.recordings_size()
+        removed = 0
+        while total > limit:
+            with self.db() as session:
+                batch = list(session.scalars(
+                    select(Recording).where(Recording.protected.is_(False)).order_by(Recording.started_at).limit(200)))
+                if not batch:
+                    break  # only protected recordings are left
+                cutoff = len(batch)
+                for index, recording in enumerate(batch):
+                    if total <= limit:
+                        cutoff = index
+                        break
+                    total -= recording.size_bytes or 0
+                chosen = batch[:cutoff]
+                if not chosen:
+                    break
+                ids = [recording.id for recording in chosen]
+                paths = [self.recording_path(recording) for recording in chosen]
+                session.execute(delete(Recording).where(Recording.id.in_(ids)))
+                session.commit()
+            removed += len(chosen)
+            for path in paths:
+                if path:
+                    path.unlink(missing_ok=True)
         return removed
 
     def recordings_size(self) -> int:

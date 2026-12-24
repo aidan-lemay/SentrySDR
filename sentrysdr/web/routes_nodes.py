@@ -570,25 +570,54 @@ async def _close_socket(websocket: WebSocket, code: int) -> None:
         pass
 
 
-@router.websocket("/agent/ws")
-async def agent_socket(websocket: WebSocket):
-    ctx: Context = websocket.app.state.ctx
+def _authenticate_socket(ctx: Context, authorization: str | None):
+    """Check a node or peer websocket's key without blocking the event loop.
+
+    Returns (is_peer, node id, node name), or the websocket close code to send."""
     with ctx.db() as db:
         try:
-            node = _authenticate(ctx, db, websocket.headers.get("authorization"))
+            node = _authenticate(ctx, db, authorization)
         except HTTPException:
-            await _close_socket(websocket, 4401)
-            return
-        is_peer, node_id = node.is_peer, node.id
+            return 4401
+        is_peer, node_id, node_name = node.is_peer, node.id, node.name
         if is_peer:
             link = db.scalar(select(PeerLink).where(PeerLink.node_id == node.id))
             if link is None or not link.enabled:
-                await _close_socket(websocket, 4403)
-                return
+                return 4403
+    return is_peer, node_id, node_name
+
+
+def _record_node_hello(ctx: Context, node_id: int, allowed: list[str], hello: dict, ip: str) -> None:
+    with ctx.db() as db:
+        node = db.get(Node, node_id)
+        if node is None:
+            return
+        node.serials, node.last_seen_at, node.last_ip = allowed, time.time(), ip
+        # Older slaves don't report these; the page then says the version is unknown.
+        node.version = _short_text(hello.get("version"), 32, r"[0-9A-Za-z.+-]+")
+        node.build = _short_text(hello.get("build"), 16, r"[0-9a-f]+")
+        db.commit()
+
+
+def _touch_node(ctx: Context, node_id: int) -> None:
+    with ctx.db() as db:
+        node = db.get(Node, node_id)
+        if node is not None:
+            node.last_seen_at = time.time()
+            db.commit()
+
+
+@router.websocket("/agent/ws")
+async def agent_socket(websocket: WebSocket):
+    ctx: Context = websocket.app.state.ctx
+    authorized = await asyncio.to_thread(_authenticate_socket, ctx, websocket.headers.get("authorization"))
+    if isinstance(authorized, int):
+        await _close_socket(websocket, authorized)
+        return
+    is_peer, node_id, node_name = authorized
     if is_peer:
         await _peer_socket(ctx, node_id, websocket)
         return
-    node_name = node.name
 
     await websocket.accept()
     ip = security.client_ip(ctx.cfg, websocket.client.host if websocket.client else None, websocket.headers)
@@ -598,19 +627,13 @@ async def agent_socket(websocket: WebSocket):
     try:
         hello = json.loads(await aio.wait_for(websocket.receive_text(), 15))
         allowed = [s for s in hello.get("serials", []) if isinstance(s, str) and SERIAL_RE.match(s)][:64]
-        with ctx.db() as db:
-            node = db.get(Node, node_id)
-            node.serials, node.last_seen_at, node.last_ip = allowed, time.time(), ip
-            # Older slaves don't report these; the page then says the version is unknown.
-            node.version = _short_text(hello.get("version"), 32, r"[0-9A-Za-z.+-]+")
-            node.build = _short_text(hello.get("build"), 16, r"[0-9a-f]+")
-            db.commit()
+        await asyncio.to_thread(_record_node_hello, ctx, node_id, allowed, hello, ip)
         previous = ctx.node_links.get(node_id)
         if previous is not None:
             await previous.ws.close(code=4409)
         ctx.node_links[node_id] = link
         writer = asyncio.create_task(link.writer())
-        ctx.audit("node.connected", ip=ip, target=node_name)
+        await asyncio.to_thread(ctx.audit, "node.connected", ip=ip, target=node_name)
         ctx.kick()
         # A listener may already be waiting (for example, after a reconnect).
         for key in ctx.live.active_keys():
@@ -632,14 +655,21 @@ async def agent_socket(websocket: WebSocket):
                     ctx.live.feed(ctx.live_key(node_id, decoded[0]), decoded[2], decoded[1])
             elif packet.get("text"):
                 try:
-                    handle_agent_message(ctx, node_id, allowed, json.loads(packet["text"]))
+                    message = json.loads(packet["text"])
+                    if not isinstance(message, dict):
+                        raise ValueError
+                    if message.get("t") == "data":
+                        await asyncio.to_thread(store_agent_data, ctx, node_id, allowed, message)
+                    else:
+                        handle_agent_message(ctx, node_id, allowed, message)
                 except ValueError:
                     pass
             if time.monotonic() - last_seen_written > 15:
                 last_seen_written = time.monotonic()
-                with ctx.db() as db:
-                    db.get(Node, node_id).last_seen_at = time.time()
-                    db.commit()
+                try:
+                    await asyncio.to_thread(_touch_node, ctx, node_id)
+                except Exception:
+                    log.exception("couldn't update last seen for node %s", node_name)
     except (WebSocketDisconnect, asyncio.TimeoutError, ValueError, AttributeError):
         pass
     finally:
@@ -650,7 +680,7 @@ async def agent_socket(websocket: WebSocket):
             ctx.tuners.node_gone(node_id)
             for serial in allowed:
                 ctx.status.pop((node_id, serial), None)
-            ctx.audit("node.disconnected", ip=ip, target=node_name)
+            await asyncio.to_thread(ctx.audit, "node.disconnected", ip=ip, target=node_name)
 
 
 async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
@@ -690,7 +720,7 @@ async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
             link.send({"t": "warning", "text": f"{node_name or 'peer'} runs version {version or 'unknown'} "
                                                f"({build or 'unknown build'}) while this server runs {__version__} ({BUILD_ID}). "
                                                "Upgrade it so feeds keep working."})
-        ctx.audit("node.connected", ip=ip, target=node_name)
+        await asyncio.to_thread(ctx.audit, "node.connected", ip=ip, target=node_name)
         ctx.kick()
         # A listener may already be waiting (for example, after a reconnect).
         for key in ctx.live.active_keys():
@@ -718,7 +748,7 @@ async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
                     if kind == "status" or (kind == "tracks" and grants["tracks"]):
                         handle_agent_message(ctx, node_id, allowed, message)
                     elif kind == "data" and grants["calls"]:
-                        store_peer_data(ctx, node_id, allowed, message)
+                        await asyncio.to_thread(store_peer_data, ctx, node_id, allowed, message)
                     elif kind == "tracks" and not refused["tracks"]:
                         refused["tracks"] = True
                         link.send({"t": "error", "text": "tracks aren't granted to this peer link"})
@@ -726,9 +756,10 @@ async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
                     pass
             if time.monotonic() - last_seen_written > 15:
                 last_seen_written = time.monotonic()
-                with ctx.db() as db:
-                    db.get(Node, node_id).last_seen_at = time.time()
-                    db.commit()
+                try:
+                    await asyncio.to_thread(_touch_node, ctx, node_id)
+                except Exception:
+                    log.exception("couldn't update last seen for peer %s", node_name)
     except (WebSocketDisconnect, asyncio.TimeoutError, ValueError, AttributeError):
         pass
     finally:
@@ -738,4 +769,4 @@ async def _peer_socket(ctx: Context, node_id: int, websocket: WebSocket):
             del ctx.node_links[node_id]
             for serial in allowed:
                 ctx.status.pop((node_id, serial), None)
-            ctx.audit("node.disconnected", ip=ip, target=node_name)
+            await asyncio.to_thread(ctx.audit, "node.disconnected", ip=ip, target=node_name)

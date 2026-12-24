@@ -970,7 +970,8 @@ class BackupBody(BaseModel):
 
 
 @router.post("/backup")
-def backup(body: BackupBody, request: Request, background: BackgroundTasks, admin: User = Depends(admin_user)):
+def backup(body: BackupBody, request: Request, background: BackgroundTasks, admin: User = Depends(admin_user),
+           db=Depends(get_db)):
     """The database and the key that decrypts its secrets, as one file. Recordings aren't included.
 
     It holds every account, setting and API key, so it needs the admin's password again.
@@ -997,5 +998,6 @@ def backup(body: BackupBody, request: Request, background: BackgroundTasks, admi
             tar.add(key, arcname="secret.key")
     os.chmod(archive, 0o600)
     ctx.audit("admin.backup_downloaded", user=admin, ip=ip_of(request))
+    db.close()  # don't hold a pool connection while the archive downloads
     return FileResponse(archive, media_type="application/gzip", filename=archive.name,
                         headers={"Cache-Control": "no-store"})
