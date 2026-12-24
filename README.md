@@ -668,7 +668,7 @@ ClearCut makes the transcript after a call is uploaded, either automatically or 
 - **On request:** **Get transcript** under a recording asks ClearCut to transcribe that call. Admins and operators can do this by default. Each user is limited to 30 requests per hour because each request uses transcription time on the ClearCut server.
 - **Matching:** SentrySDR matches a recording to its ClearCut call by system, talkgroup, and start time. ClearCut lists only recent calls. On a very busy talkgroup, a call can scroll off the list before SentrySDR matches it.
 
-ClearCut has no published API docs. The upload format comes from the `clearcut_uploader` plugin in [galenguyer/trunk-recorder](https://github.com/galenguyer/trunk-recorder/tree/clearcut). The read and transcribe calls come from [ClearCut_Mobile](https://github.com/aidan-lemay/ClearCut_Mobile).
+ClearCut has no published API docs. The upload format comes from [trunk-recorder-clearcut-uploader](https://github.com/galenguyer/trunk-recorder-clearcut-uploader). The read and transcribe calls come from [ClearCut_Mobile](https://github.com/aidan-lemay/ClearCut_Mobile).
 
 ### Health warnings
 

@@ -4,10 +4,9 @@ Broadcastify's published API takes the fields ts, tg, src and freq, while trunk-
 plugin sends a metadata file instead. Both are sent, with matching values. A conventional
 channel's talkgroup is its frequency slot on the node.
 
-ClearCut has no published docs. The upload format comes from the clearcut_uploader
-plugin in galenguyer/trunk-recorder (branch ``clearcut``). The read and transcribe
-calls come from aidan-lemay/ClearCut_Mobile. ClearCut makes the transcript itself
-after an upload and adds it to the call object.
+ClearCut has no published docs. The upload format comes from galenguyer/trunk-recorder-clearcut-uploader.
+The read and transcribe calls come from aidan-lemay/ClearCut_Mobile. ClearCut makes the
+transcript itself after an upload and adds it to the call object.
 """
 from __future__ import annotations
 
@@ -71,6 +70,12 @@ def rdio_form(recording, target, system_id: int, api_key: str) -> dict[str, str]
 
 
 def clearcut_form(recording, target, api_key: str) -> dict[str, str]:
+    """The multipart fields trunk-recorder's clearcut_uploader sends.
+
+    Trunk Recorder's per-transmission error, spike and emergency counters have no
+    equivalent here, so those fields stay 0. OTA aliases are optional there and are
+    not sent. A call with no unit ID sends an empty source list.
+    """
     unit = _unit_id(recording)
     return {
         "freq": str(recording.frequency_hz),
@@ -137,7 +142,6 @@ async def send_clearcut(cfg, client: httpx.AsyncClient, server: str, api_key: st
                 server.rstrip("/") + "/api/v1/upload",
                 data=clearcut_form(recording, target, api_key),
                 files={"call": (m4a.name, handle, "application/octet-stream")},
-                headers={"Expect": ""},
             )
     _check("ClearCut", response)
 
