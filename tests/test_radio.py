@@ -487,6 +487,24 @@ def test_retention_is_configurable_and_zero_keeps_forever(ctx, tmp_path, admin):
     assert ctx.apply_retention()["recordings"] == 1
 
 
+def test_retention_unlinks_recordings_after_releasing_the_database(ctx, tmp_path, admin, monkeypatch):
+    call = store(ctx, tmp_path, started=time.time() - 100 * 86400)
+    with ctx.db() as session:
+        path = ctx.recording_path(session.get(Recording, call))
+    checked = []
+    original = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self == path:
+            checked.append(ctx.db.kw["bind"].pool.checkedout())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    admin.patch("/api/admin/settings", json={"recording_retention_days": 30})
+    assert ctx.apply_retention()["recordings"] == 1
+    assert checked == [0] and not path.exists()
+
+
 def test_audit_retention(ctx, admin):
     admin.patch("/api/admin/settings", json={"audit_retention_days": 1})
     assert ctx.apply_retention(now=time.time() + 3 * 86400)["audit"] > 0
@@ -2329,6 +2347,25 @@ def test_map_aircraft_link_to_their_messages(ctx, app, admin, tmp_path):
     assert "registration" not in items["bbbbbb"]
 
 
+def test_tar1090_map_assets_release_the_database_before_file_response(ctx, app, admin, tmp_path, monkeypatch):
+    from sentrysdr.web import routes_radio
+    root = tmp_path / "tar1090"
+    root.mkdir()
+    (root / "plane.js").write_text("console.log('plane');")
+    app.state.tar1090_dir = root
+    checked = []
+    original = routes_radio.FileResponse
+
+    def response(*args, **kwargs):
+        checked.append(ctx.db.kw["bind"].pool.checkedout())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(routes_radio, "FileResponse", response)
+    reply = admin.get("/api/tar1090/plane.js")
+    assert reply.status_code == 200 and reply.text == "console.log('plane');"
+    assert checked == [0]
+
+
 def test_messages_link_to_currently_tracked_aircraft(ctx, app, admin, tmp_path):
     import gzip
     db2 = tmp_path / "tar1090" / "db2"
@@ -2839,12 +2876,22 @@ def test_protected_recordings_over_the_limit_warn(ctx, admin, monkeypatch):
     assert "Protected recordings alone (2.0 GB) exceed the 1 GB limit" in warnings_text(admin)
 
 
-def test_backup_needs_the_password_and_holds_the_database(ctx, admin, operator, tmp_path):
+def test_backup_needs_the_password_and_holds_the_database(ctx, admin, operator, tmp_path, monkeypatch):
     import io, tarfile
+    from sentrysdr.web import routes_admin
+    checked = []
+    original = routes_admin.FileResponse
+
+    def response(*args, **kwargs):
+        checked.append(ctx.db.kw["bind"].pool.checkedout())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(routes_admin, "FileResponse", response)
     assert operator.post("/api/admin/backup", json={"password": PASSWORD}).status_code == 403
     assert admin.post("/api/admin/backup", json={"password": "wrong-password-123"}).status_code == 403
     reply = admin.post("/api/admin/backup", json={"password": PASSWORD})
     assert reply.status_code == 200 and reply.headers["content-type"] == "application/gzip"
+    assert checked == [0]
     with tarfile.open(fileobj=io.BytesIO(reply.content)) as tar:
         names = tar.getnames()
         tar.extractall(tmp_path / "restore", filter="data")

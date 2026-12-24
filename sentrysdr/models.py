@@ -741,6 +741,9 @@ def make_session_factory(db_path: Path):
     engine = create_engine(
         f"sqlite:///{db_path}",
         connect_args={"check_same_thread": False, "timeout": 30},
+        # Browser asset requests, background writes and node sockets share this pool;
+        # the default 5 + 10 exhausted under a brief SQLite write wait.
+        pool_size=10, max_overflow=20,
     )
 
     @event.listens_for(engine, "connect")
