@@ -158,3 +158,18 @@ def test_unit_id_detector_toggles():
     detector = unitids.Detector(mdc=False, ge_star=False)
     detector.feed(mdc)
     assert detector.finish() is None
+
+
+def test_detector_collects_two_mdc_bursts_in_one_recording():
+    audio = pcm(mdc_samples(24, offset=400, noise=200)) + pcm(mdc_samples(4369, offset=400, noise=200))
+    detector = unitids.Detector(mdc=True)
+    for start in range(0, len(audio), 4096):
+        detector.feed(audio[start:start + 4096])
+    assert detector.finish_all() == ["24", "4369"]
+
+
+def test_detector_returns_each_distinct_mdc_id_once():
+    audio = pcm(mdc_samples(456)) + pcm(mdc_samples(456))
+    detector = unitids.Detector(mdc=True)
+    detector.feed(audio)
+    assert detector.finish_all() == ["456"]

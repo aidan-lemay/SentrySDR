@@ -401,7 +401,7 @@ def test_invalid_schedule_refused(admin):
 
 
 # --- recordings ------------------------------------------------------------
-def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target_name="K1ABC", unit_id=None):
+def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target_name="K1ABC", unit_id=None, unit_ids=None):
     started = started or time.time()
     audio = tmp_path / f"{uuid.uuid4()}.mp3"
     audio.write_bytes(b"ID3fake-mp3-data")
@@ -410,16 +410,24 @@ def store(ctx, tmp_path, *, target_id=None, source_id=None, started=None, target
         "target_id": target_id, "target_name": target_name, "recorder_name": "r", "frequency_hz": 444_444_000,
         "modulation": "nfm", "started_at": started, "ended_at": started + 3, "duration": 3.0,
         **({"unit_id": unit_id} if unit_id is not None else {}),
+        **({"unit_ids": unit_ids} if unit_ids is not None else {}),
     }
     assert ctx.store_call(meta, audio, "node")
     return meta["id"]
+
+
+def test_recordings_show_and_search_all_distinct_unit_ids(ctx, tmp_path, admin):
+    call = store(ctx, tmp_path, unit_id="24", unit_ids=["24", "4369"])
+    found = admin.get("/api/recordings", params={"search": "4369"}).json()["items"]
+    assert [item["id"] for item in found] == [call]
+    assert found[0]["unit_id"] == "24" and found[0]["unit_ids"] == ["24", "4369"]
 
 
 def test_recordings_show_and_search_p25_unit_id(ctx, tmp_path, admin):
     call = store(ctx, tmp_path, unit_id="456")
     found = admin.get("/api/recordings", params={"search": "456"}).json()["items"]
     assert [item["id"] for item in found] == [call]
-    assert found[0]["unit_id"] == "456"
+    assert found[0]["unit_id"] == "456" and found[0]["unit_ids"] == ["456"]
 
 
 def test_recordings_survive_deleting_their_setup(ctx, tmp_path, admin):
@@ -552,6 +560,21 @@ def test_uploads_carry_p25_unit_id():
     assert uploaders.rdio_form(recording, target, 11, "key")["source"] == "456"
     assert json.loads(uploaders.clearcut_form(recording, target, "key")["source_list"]) == [
         {"pos": 0, "src": 456, "time": 1000}
+    ]
+
+
+def test_uploads_carry_every_distinct_unit_id_where_supported():
+    recording = SimpleNamespace(frequency_hz=444_444_000, started_at=1000.4, ended_at=1008.4, duration=8.0,
+                                modulation="nfm", unit_id="24", unit_ids=["24", "4369"])
+    target = SimpleNamespace(broadcastify_slot=3, rdio_talkgroup=54241, clearcut_id=77,
+                             broadcastify_system_ref=1, name="Dispatch")
+    assert uploaders.broadcastify_form(
+        recording, target, uploaders.broadcastify_metadata(recording, target), 1, "key",
+    )["src"] == "24"
+    assert uploaders.rdio_form(recording, target, 11, "key")["source"] == "24"
+    assert json.loads(uploaders.clearcut_form(recording, target, "key")["source_list"]) == [
+        {"pos": 0, "src": 24, "time": 1000},
+        {"pos": 1, "src": 4369, "time": 1000},
     ]
 
 

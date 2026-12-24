@@ -4,10 +4,9 @@ Broadcastify's published API takes the fields ts, tg, src and freq, while trunk-
 plugin sends a metadata file instead. Both are sent, with matching values. A conventional
 channel's talkgroup is its frequency slot on the node.
 
-ClearCut has no published docs. The upload format comes from the clearcut_uploader
-plugin in galenguyer/trunk-recorder (branch ``clearcut``). The read and transcribe
-calls come from aidan-lemay/ClearCut_Mobile. ClearCut makes the transcript itself
-after an upload and adds it to the call object.
+ClearCut has no published docs. The upload format comes from galenguyer/trunk-recorder-clearcut-uploader.
+The read and transcribe calls come from aidan-lemay/ClearCut_Mobile. ClearCut makes the
+transcript itself after an upload and adds it to the call object.
 """
 from __future__ import annotations
 
@@ -47,14 +46,27 @@ class UploadRejected(UploadError):
     """The destination refused this call for good, so retrying can't help."""
 
 
+def _unit_ids(recording) -> list[int]:
+    """Every distinct source/unit ID on the call, in first-heard order."""
+    raw = getattr(recording, "unit_ids", None)
+    values = list(raw) if isinstance(raw, (list, tuple)) else []
+    if not values:
+        values = [getattr(recording, "unit_id", None)]
+    found: list[int] = []
+    for value in values:
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            continue
+        if 0 < number <= 0xFFFFFF and number not in found:
+            found.append(number)
+    return found
+
+
 def _unit_id(recording) -> int | None:
-    """The call's P25 source/unit ID, when it has one."""
-    value = getattr(recording, "unit_id", None)
-    try:
-        number = int(str(value).strip())
-    except (TypeError, ValueError):
-        return None
-    return number if 0 < number <= 0xFFFFFF else None
+    """The call's primary source/unit ID, when it has one."""
+    found = _unit_ids(recording)
+    return found[0] if found else None
 
 
 def rdio_form(recording, target, system_id: int, api_key: str) -> dict[str, str]:
@@ -71,7 +83,13 @@ def rdio_form(recording, target, system_id: int, api_key: str) -> dict[str, str]
 
 
 def clearcut_form(recording, target, api_key: str) -> dict[str, str]:
-    unit = _unit_id(recording)
+    """The multipart fields trunk-recorder's clearcut_uploader sends.
+
+    Trunk Recorder's per-transmission error, spike and emergency counters have no
+    equivalent here, so those fields stay 0. OTA aliases are optional there and are
+    not sent. A call with no unit ID sends an empty source list.
+    """
+    units = _unit_ids(recording)
     return {
         "freq": str(recording.frequency_hz),
         "error_count": "0",
@@ -82,7 +100,10 @@ def clearcut_form(recording, target, api_key: str) -> dict[str, str]:
         "talkgroup_num": str(target.clearcut_id),
         "emergency": "0",
         "api_key": api_key,
-        "source_list": json.dumps([{"pos": 0, "src": unit, "time": int(recording.started_at)}]) if unit else "[]",
+        "source_list": json.dumps([
+            {"pos": index, "src": unit, "time": int(recording.started_at)}
+            for index, unit in enumerate(units)
+        ]),
     }
 
 
@@ -137,7 +158,6 @@ async def send_clearcut(cfg, client: httpx.AsyncClient, server: str, api_key: st
                 server.rstrip("/") + "/api/v1/upload",
                 data=clearcut_form(recording, target, api_key),
                 files={"call": (m4a.name, handle, "application/octet-stream")},
-                headers={"Expect": ""},
             )
     _check("ClearCut", response)
 

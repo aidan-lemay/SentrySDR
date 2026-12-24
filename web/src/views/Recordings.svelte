@@ -245,9 +245,13 @@
         <div class="small data-note"><strong>Data:</strong> {call.data_note}</div>
       {/if}
       <div class="small dim">
-        {call.source_name} on {call.node_name}{#if call.unit_id || call.tone || call.tone_outs?.length}{' · '}{/if}
-        {#if call.unit_id}<span class="mono small unit-chip" title="Radio unit ID">Unit {call.unit_id}</span>{/if}
-        {#if call.unit_id && (call.tone || call.tone_outs?.length)}{' · '}{/if}
+        {call.source_name} on {call.node_name}{#if call.unit_id || call.unit_ids?.length || call.tone || call.tone_outs?.length}{' · '}{/if}
+        {#if call.unit_ids?.length}
+          {#each call.unit_ids as unit (unit)}<span class="mono small unit-chip" title="Radio unit ID">Unit {unit}</span>{/each}
+        {:else if call.unit_id}
+          <span class="mono small unit-chip" title="Radio unit ID">Unit {call.unit_id}</span>
+        {/if}
+        {#if (call.unit_id || call.unit_ids?.length) && (call.tone || call.tone_outs?.length)}{' · '}{/if}
         {#if call.tone}<a class="mono small tone-chip" href={`#/recordings?tone=${encodeURIComponent(call.tone)}`} title="Show only calls with this tone">{call.tone}</a>{/if}
         {#each call.tone_outs as page (page.at)}{#if page.id}<a class="small tone-chip" href={`#/recordings?tone_out=${page.id}`} title="Show only calls with this tone-out">{page.label}</a>{:else}<span class="small tone-chip" title="No named tone-out matched this page">{page.label}</span>{/if}{/each}
       </div>

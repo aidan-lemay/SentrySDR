@@ -274,6 +274,19 @@ def clean_unit_id(value) -> str | None:
     return str(number) if 0 < number <= 0xFFFFFF else None
 
 
+def clean_unit_ids(values, primary=None) -> list[str]:
+    """Every distinct valid unit ID, in first-heard order."""
+    raw = [] if values is None else ([values] if isinstance(values, (str, int)) else list(values))
+    if primary is not None:
+        raw.insert(0, primary)
+    found: list[str] = []
+    for value in raw:
+        unit = clean_unit_id(value)
+        if unit and unit not in found:
+            found.append(unit)
+    return found
+
+
 def _p25_unit_id(text: str) -> str | None:
     for pattern in P25_UNIT_PATTERNS:
         found = pattern.search(text)
@@ -499,12 +512,13 @@ class CallWriter:
         self.subaudio = subaudible.Collector(subaudio_rate, seconds) if rule else None
         # Pages in the call, only when its target decodes tone-outs.
         self.toneouts = toneouts.Detector(rate) if spec.get("tone_outs") else None
-        # MDC1200 and GE-Star bursts at the start or end of analog FM calls.
+        # MDC1200 and GE-Star unit ID bursts anywhere in analog FM calls.
         self.unitids = (unitids.Detector(spec.get("mdc"), spec.get("ge_star"), spec.get("ge_star_format") or "B")
                         if spec.get("mdc") or spec.get("ge_star") else None)
         self.id = str(uuid.uuid4())
         self.started_at = time.time()
-        self.unit_id: str | None = None  # P25 or analog source/unit ID, when one is reported
+        self.unit_ids: list[str] = []  # P25 or analog source/unit IDs, in first-heard order
+        self.unit_id: str | None = None  # the first unit ID, for single-source consumers
         self.raw_path = tmp_dir / f"{self.id}.raw"
         self.handle = open(self.raw_path, "wb")
         self.bytes = 0
@@ -512,6 +526,13 @@ class CallWriter:
     @property
     def duration(self) -> float:
         return self.bytes / (2 * self.rate)
+
+    def add_unit_id(self, value) -> None:
+        unit = clean_unit_id(value)
+        if unit and unit not in self.unit_ids:
+            self.unit_ids.append(unit)
+            if self.unit_id is None:
+                self.unit_id = unit
 
     def _keep(self, spans: list[tuple[float, float]]) -> float:
         """Cut the recording down to these stretches, as a scanner's tone squelch would have
@@ -582,8 +603,9 @@ class CallWriter:
                 log.error("[%s] encoding failed: %s", self.serial, err.decode(errors="replace")[:300])
                 mp3.unlink(missing_ok=True)
                 return False
-            if self.unit_id is None and self.unitids is not None:
-                self.unit_id = self.unitids.finish()
+            if self.unitids is not None:
+                for unit in await asyncio.to_thread(self.unitids.finish_all):
+                    self.add_unit_id(unit)
             spec = self.spec
             meta = {
                 "id": self.id,
@@ -599,8 +621,9 @@ class CallWriter:
                 "ended_at": self.started_at + trimmed + self.duration,
                 "duration": self.duration,
             }
-            if self.unit_id is not None:
+            if self.unit_ids:
                 meta["unit_id"] = self.unit_id
+                meta["unit_ids"] = list(self.unit_ids)
             if tone is not None:
                 meta["tone"] = subaudible.label(tone)
             pages = self.toneouts.pages() if self.toneouts is not None else []
@@ -680,7 +703,7 @@ class Worker:
         if heard.unit_at != previous_unit_at and self._decoder_writer is not None:
             writer = self._decoder_writer
             if heard.unit_at >= writer.started_at - 0.5:
-                writer.unit_id = heard.unit_id
+                writer.add_unit_id(heard.unit_id)
         for event in heard.take_events():
             self.sup.data(self.serial, self.spec or {}, event)
         if not fed:
@@ -1038,7 +1061,7 @@ class Worker:
                 if writer is None:
                     writer = CallWriter(cfg, live, self.serial, rate, self.sup.tmp_dir, self.sup.call_sink)
                     if heard is not None and heard.unit_id and heard.unit_at >= writer.started_at - 0.5:
-                        writer.unit_id = heard.unit_id
+                        writer.add_unit_id(heard.unit_id)
                     self._decoder_writer = writer
                     shown = False
                 if not digital:
