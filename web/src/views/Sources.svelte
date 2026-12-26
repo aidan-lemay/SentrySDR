@@ -357,7 +357,7 @@
                   {/each}
                   {#if source.plan}<span class="small dim">Reading {rateLabel(source.plan.rate)} around {formatMHz(source.plan.center_hz)}, gain {gainLabel(source.gain_db)}, {source.channels.filter((c) => c.fits).length} of at most {source.max_channels} channels</span>{/if}
                   {#if source.load != null}
-                    <br /><span class={`small ${source.load > 0.7 ? 'st-warn' : 'dim'}`} title="How long processing takes compared with the radio it covers. Over 100% it would fall behind and drop audio.">Processing load {Math.round(source.load * 100)}%{source.load > 0.7 ? ': close to its limit. Remove a channel, or check the machine under Admin > SDR sources.' : ''}</span>
+                    <br /><span class={`small ${source.load > 0.7 ? 'st-warn' : 'dim'}`} title="How long SentrySDR's processing takes compared with the radio it covers. Over 100% it would fall behind and drop audio.">Processing load {Math.round(source.load * 100)}%{source.load > 0.7 ? ': close to its limit. Remove a channel, or check the machine under Admin > SDR sources.' : ''}</span>
                   {/if}
                 {:else if source.active_target}
                   <span class="mono nowrap">{formatMHz(source.active_target.frequency_hz)}</span><br />
@@ -367,6 +367,9 @@
                     <br /><span class="small">Squelch {source.active_target.squelch == null ? 'off' : `${source.active_target.squelch} dB`}, gain {gainLabel(source.active_target.gain_db)}{source.active_target.from_profile ? ', saved profile' : ''}</span>
                   {/if}
                   {#if source.active_is_schedule}<br /><span class="st-warn small">Schedule: {source.active_recorder_name}</span>{/if}
+                  {#if source.load != null}
+                    <br /><span class={`small ${source.load > 0.7 ? 'st-warn' : 'dim'}`} title="How long SentrySDR's processing takes compared with the audio it covers. Over 100% it would fall behind and drop audio.">Processing load {Math.round(source.load * 100)}%{source.load > 0.7 ? ': close to its limit. Check the machine under Admin > SDR sources.' : ''}</span>
+                  {/if}
                 {:else}
                   <span class="dim">Nothing assigned</span>
                 {/if}

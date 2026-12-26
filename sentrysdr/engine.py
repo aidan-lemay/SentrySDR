@@ -71,6 +71,7 @@ RADIO_KEYS = ("kind", "frequency_hz", "modulation", "squelch", "gain_db", "ppm",
               "rate", "multi", "uat_in")
 MULTI_STATUS_SECONDS = 1.0  # how often a multi-channel SDR's levels are published
 LOAD_SMOOTHING = 0.05  # each block's share of the processing load figure: a few seconds' average
+LOAD_PUBLISH_SECONDS = 1.0  # how often a worker's processing load is published
 MULTI_READ_TIMEOUT = 5.0  # rtl_sdr sends a block every 50 ms or so; this long with nothing means it's stuck
 
 
@@ -663,7 +664,7 @@ class Worker:
         self.rtl_tcp: dict = {}  # address and whether a client is connected, while serving rtl_tcp
         self.channel_status: dict = {}  # multi-channel: {target_id: in_call, call_started, last_call_at, level_db}
         self.level_watch: dict[int, list[float]] = {}  # multi-channel channels being measured: their levels, as they come
-        self.load: float | None = None  # multi-channel: processing time over radio time, smoothed
+        self.load: float | None = None  # processing time over audio or radio time, smoothed
         self._saving: set[asyncio.Task] = set()  # finished calls being encoded and stored
         self._decoder_writer: CallWriter | None = None  # the active digital call, for decoder metadata
         # Serializes every stop→start pair, so apply, restart and a measurement resume can't
@@ -671,6 +672,13 @@ class Worker:
         self._lifecycle = asyncio.Lock()
         self._reset_seen = asyncio.Event()
         self._last_reset_restart = -RESET_RESTART_GAP
+
+    def _note_load(self, elapsed: float, covered: float) -> None:
+        """Record engine processing time over the audio or radio time it covered, smoothed."""
+        if covered <= 0:
+            return
+        sample = elapsed / covered
+        self.load = sample if self.load is None else self.load + (sample - self.load) * LOAD_SMOOTHING
 
     def snapshot(self) -> dict:
         return {
@@ -994,6 +1002,7 @@ class Worker:
 
     async def _run_audio(self, index: int, spec: dict) -> str:
         cfg = self.cfg
+        self.load = None
         rate = pipelines.pcm_rate(spec)
         framer = PcmFramer(pipelines.pcm_channels(spec))
         volume = VolumeControl()
@@ -1035,6 +1044,7 @@ class Worker:
             )))
             self._publish("listening", "")
             open_since: float | None = None
+            last_load_publish = 0.0
             shown = False  # a blip shorter than min_call_seconds is not a call, so don't show ON AIR
             warn_stuck = spec["squelch"] is not None and not digital
 
@@ -1053,6 +1063,7 @@ class Worker:
                     continue
                 if not chunk:
                     break
+                load_start = time.perf_counter()
                 chunk = framer(chunk)
                 if not chunk:
                     continue
@@ -1072,6 +1083,10 @@ class Worker:
                     chunk = audio_filter(chunk, spec["modulation"], live.get("tone_filter"), rate)
                 chunk = volume(chunk, live.get("volume_db", 0))
                 writer.write(chunk)
+                self._note_load(time.perf_counter() - load_start, len(chunk) / (2 * rate))
+                if time.monotonic() - last_load_publish >= LOAD_PUBLISH_SECONDS:
+                    last_load_publish = time.monotonic()
+                    self._publish()
                 if not shown and writer.duration >= cfg.min_call_seconds:
                     # On air only once the call is long enough to be kept, as a multi-channel does.
                     shown = True
@@ -1164,9 +1179,7 @@ class Worker:
                 # Processing time over the length of radio it covered. Over 1 would mean falling behind.
                 block = time.perf_counter() - started
                 radio = (len(data) // 2) / spec["rate"]
-                if radio > 0:
-                    sample = block / radio
-                    self.load = sample if self.load is None else self.load + (sample - self.load) * LOAD_SMOOTHING
+                self._note_load(block, radio)
                 now_ = time.monotonic()
                 current = {c["target_id"]: c for c in (self.spec or spec).get("multi", [])}
                 if viewer.watching:

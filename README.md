@@ -554,7 +554,7 @@ On the Sources page, open **Change assignment** and choose **Multi-channel**. Th
 
 **How many channels:** Each SDR can record up to 8 channels at once. An administrator can set a number under **Admin > SDR sources**, up to 16. **Check this machine** times the DSP on the machine the SDR is plugged into. It tests a typical span and the widest span, allowing about 3 times the DSP's own time for the rest of recording. It recommends how many channels keep it under half of real time. The check needs no stick, so nothing pauses.
 
-The check is cursory. The Sources page shows each multi-channel SDR's real **processing load**: how long its processing takes compared with the radio it covers. It warns past 70%. Over 100%, the SDR would fall behind and drop audio. As a guide, 14 channels on one stick took about 14% on a desktop. A Raspberry Pi 4 is roughly 5 to 8 times slower per core.
+The check is cursory. The Sources page shows each audio SDR's **processing load**: how long SentrySDR's processing takes compared with the audio or radio it covers. Single-channel sources measure their audio processing after `rtl_fm`; multi-channel sources measure their DSP. The SDR and encoder tools' own CPU is not included. It warns past 70%. Over 100%, the SDR would fall behind and drop audio. As a guide, 14 channels on one stick took about 14% on a desktop. A Raspberry Pi 4 is roughly 5 to 8 times slower per core.
 
 Multi-channel uses the same DSP as the [web tuner](#web-tuner), so it needs `numpy` and is not available on 32-bit Raspberry Pi OS. Its recordings come from that DSP rather than `rtl_fm`. It has been tested on air with NFM on an R820T.
 

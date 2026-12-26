@@ -233,7 +233,7 @@ def _multi_view(ctx: Context, db, source: Source, active: Recorder | None, recor
     A schedule that has taken it over shows as usual, as the one active target.
     """
     if not source.multichannel:
-        return {"multichannel": False, "channels": [], "plan": None, "load": None}
+        return {"multichannel": False, "channels": [], "plan": None, "load": status.get("load")}
     mine = [r for r in recorders if r.source_id == source.id]
     actives, bases = schedule.resolve_sets(mine, datetime.now(ctx.cfg.tz)).get(source.id, ([], []))
     running, _, taken_over = ctx.running_recorders(db, source, actives, bases)
