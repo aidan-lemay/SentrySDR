@@ -116,6 +116,13 @@ def test_ais_feed_destinations_must_be_public():
     assert feeds.clean("ais", {"udp": [{"service": "aishub", "host": "8.8.8.8", "port": 1234}]})["udp"][0]["host"] == "8.8.8.8"
 
 
+def test_source_view_reports_processing_load_for_single_channel(admin, ctx):
+    source = make_source(admin)
+    ctx.set_status(ctx.local_node_id, "SER1", {"state": "listening", "load": 0.123})
+    row = source_row(admin, source)
+    assert row["multichannel"] is False and row["load"] == 0.123
+
+
 def test_source_view_reports_decoded_data_without_a_call(admin, ctx):
     source = make_source(admin)
     ctx.set_status(ctx.local_node_id, "SER1", {

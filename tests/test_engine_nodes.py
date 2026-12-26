@@ -100,6 +100,20 @@ async def test_each_transmission_becomes_one_mp3_call(tmp_path):
     assert list((cfg.recordings_dir / ".tmp").glob("*.raw")) == []
 
 
+async def test_single_channel_reports_processing_load(tmp_path):
+    bins = tmp_path / "bin"
+    install_tool(bins, "rtl_fm", "#!/usr/bin/env python3\nimport sys,time\nwhile True:\n  sys.stdout.buffer.write(b'\\x10\\x00'*1600);sys.stdout.flush();time.sleep(0.05)\n")
+    statuses = {}
+    sup = supervisor(make_config(tmp_path, bin_dirs=[bins]), [], statuses=statuses)
+    try:
+        await sup.apply({"SER1": spec(tone_filter="high")})
+        assert await wait_for(lambda: any(s.get("load") is not None for s in statuses.get("SER1", [])), timeout=10)
+        loads = [s["load"] for s in statuses["SER1"] if s.get("load") is not None]
+        assert loads and 0 <= loads[-1] < 1
+    finally:
+        await sup.shutdown()
+
+
 async def test_huge_stderr_line_does_not_hang_the_tool(tmp_path):
     bins = tmp_path / "bin"
     install_tool(bins, "rtl_fm", "#!/usr/bin/env python3\nimport sys,time\nsys.stderr.write('x'*300000);sys.stderr.flush()\nfor i in range(10):\n  sys.stderr.write('y'*100000);sys.stdout.buffer.write(b'A'*3200);sys.stdout.flush();time.sleep(0.02)\ntime.sleep(60)\n")
